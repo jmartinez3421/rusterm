@@ -1,12 +1,18 @@
 //! Pintado de la barra lateral.
 
+use std::time::Duration;
+
 use gpui::{
-    AnyElement, AppContext, Context, ElementId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    Animation, AnimationExt, AnyElement, AppContext, Context, ElementId, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
-use super::workspace::{Section, SpaceColor, Tab, TabId};
+use super::{
+    icon,
+    swipe::Step,
+    workspace::{Section, Space, SpaceColor, Tab, TabId},
+};
 use crate::{
     main_view::{EditTarget, MainView},
     theme,
@@ -48,6 +54,19 @@ fn space_color(color: SpaceColor) -> gpui::Hsla {
     theme::hsla(theme::palette(index))
 }
 
+/// Icono del Espacio o, si no tiene, un punto de su color.
+pub fn space_mark(space: &Space, size: Pixels, opacity: f32) -> AnyElement {
+    let color = space_color(space.color).opacity(opacity);
+    icon::render(space.icon.as_deref(), size, color).unwrap_or_else(|| {
+        div()
+            .size(px(8.))
+            .flex_none()
+            .rounded_full()
+            .bg(color)
+            .into_any_element()
+    })
+}
+
 fn row_id(name: &'static str, id: TabId) -> ElementId {
     (name, id as usize).into()
 }
@@ -73,10 +92,20 @@ impl MainView {
             .text_color(theme::hsla(theme::FOREGROUND))
             .child(
                 div()
-                    .size(px(8.))
+                    .id("space-icon")
+                    .size(px(16.))
                     .flex_none()
-                    .rounded_full()
-                    .bg(space_color(space.color)),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .hover(|style| style.bg(theme::hsla(theme::hover())))
+                    .child(space_mark(space, px(14.), 1.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.pick_icon(EditTarget::Space, window, cx);
+                    })),
             )
             .child(title)
             .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
@@ -96,15 +125,12 @@ impl MainView {
             .h(px(1.))
             .bg(theme::hsla(theme::active()));
 
-        div()
-            .w(SIDEBAR_WIDTH)
-            .h_full()
-            .flex_none()
+        let content = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .pt(px(40.))
-            .bg(theme::hsla(theme::sidebar()))
-            .text_size(px(12.5))
             .child(header)
             .child(
                 div()
@@ -129,7 +155,36 @@ impl MainView {
                             .children(sessions)
                             .child(new_terminal_row(cx)),
                     ),
-            )
+            );
+        let content = match self.slide() {
+            None => content.into_any_element(),
+            // El contenido entra desde el lado hacia el que se ha ido.
+            Some((step, count)) => {
+                let side = if step == Step::Next { 1. } else { -1. };
+                let animation =
+                    Animation::new(Duration::from_millis(160)).with_easing(gpui::ease_out_quint());
+                content
+                    .with_animation(("space", count), animation, move |content, progress| {
+                        content
+                            .left(px(40. * side * (1. - progress)))
+                            .opacity(progress)
+                    })
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .w(SIDEBAR_WIDTH)
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pt(px(40.))
+            .bg(theme::hsla(theme::sidebar()))
+            .text_size(px(12.5))
+            .overflow_hidden()
+            .child(content)
+            .children(self.icon_picker())
             .child(self.render_spaces(cx))
             .into_any_element()
     }
@@ -190,11 +245,34 @@ impl MainView {
                 view.close_tab(id, window, cx);
             }))
         });
+        let tint = if tab.live && tab.icon.is_some() {
+            space_color(self.workspace().space().color)
+        } else {
+            theme::hsla(theme::MUTED)
+        };
+        let icon = icon::render(tab.icon.as_deref(), px(14.), tint)
+            .or_else(|| icon::render(Some("terminal"), px(14.), tint));
+        let icon = div()
+            .id(row_id("icon", id))
+            .size(px(16.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(icon)
+            // En una fila sin activar, el clic la activa como en el resto de la fila.
+            .on_click(cx.listener(move |view, _, window, cx| {
+                if active {
+                    cx.stop_propagation();
+                    view.pick_icon(EditTarget::Tab(id), window, cx);
+                }
+            }));
         let dragged = DraggedTab {
             id,
             label: label.clone(),
         };
-        row.child(div().flex_1().min_w_0().truncate().child(label))
+        row.child(icon)
+            .child(div().flex_1().min_w_0().truncate().child(label))
             .child(pin)
             .children(close)
             .on_click(
@@ -228,13 +306,7 @@ impl MainView {
             .iter()
             .enumerate()
             .map(|(index, space)| {
-                let color = space_color(space.color);
-                let dot = div().size(px(8.)).rounded_full();
-                let dot = if index == current {
-                    dot.bg(color)
-                } else {
-                    dot.bg(color.opacity(0.35))
-                };
+                let opacity = if index == current { 1. } else { 0.4 };
                 div()
                     .id(("space", index))
                     .size(px(22.))
@@ -243,9 +315,9 @@ impl MainView {
                     .justify_center()
                     .rounded(px(6.))
                     .hover(|style| style.bg(theme::hsla(theme::hover())))
-                    .child(dot)
+                    .child(space_mark(space, px(14.), opacity))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.change_workspace(window, cx, move |workspace| {
+                        view.switch_space(window, cx, move |workspace| {
                             workspace.select_space(index)
                         });
                     }))

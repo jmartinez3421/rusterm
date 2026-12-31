@@ -6,19 +6,24 @@ use alacritty_terminal::tty;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
-    PromptLevel, Render, SharedString, Styled, Subscription, Task, Window, canvas, div, px,
+    PromptLevel, Render, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, Task,
+    Window, canvas, div, px,
 };
 
 use crate::{
     app::{
-        ActivateTab, AddSpace, CloseTerminal, Minimize, NewTerminal, NextSpace, PreviousSpace,
-        RecolorSpace, RemoveSpace, RenameSpace, RenameTerminal, TogglePin, ToggleSidebar,
+        ActivateTab, AddSpace, ChangeSpaceIcon, ChangeTerminalIcon, CloseTerminal, Minimize,
+        NewTerminal, NextSpace, PreviousSpace, RecolorSpace, RemoveSpace, RenameSpace,
+        RenameTerminal, TogglePin, ToggleSidebar,
     },
     config::Config,
     sidebar::{
         SIDEBAR_WIDTH,
+        icon_picker::{IconPicker, PickerEvent},
         name_editor::{NameEditor, NameEvent},
+        space_mark,
         store::Store,
+        swipe::{Step, Swipe, THRESHOLD},
         workspace::{Section, TabId, Workspace},
     },
     terminal::terminal_view::{TerminalEvent, TerminalView},
@@ -54,6 +59,12 @@ struct Terminal {
     _events: Subscription,
 }
 
+struct Picking {
+    target: EditTarget,
+    picker: Entity<IconPicker>,
+    _events: Subscription,
+}
+
 struct Editing {
     target: EditTarget,
     editor: Entity<NameEditor>,
@@ -68,6 +79,10 @@ pub struct MainView {
     /// Recibe el teclado cuando no hay ninguna terminal a la vista.
     focus: FocusHandle,
     editing: Option<Editing>,
+    picking: Option<Picking>,
+    swipe: Swipe,
+    /// Último cambio de Espacio y cuántos van, para animar cada uno.
+    slide: Option<(Step, usize)>,
     overlay: Overlay,
     overlay_timer: Option<Task<()>>,
 }
@@ -87,6 +102,9 @@ impl MainView {
             terminals: HashMap::new(),
             focus: cx.focus_handle(),
             editing: None,
+            picking: None,
+            swipe: Swipe::default(),
+            slide: None,
             overlay: Overlay::Hidden,
             overlay_timer: None,
         };
@@ -136,7 +154,7 @@ impl MainView {
         {
             self.start(id, window, cx);
         }
-        if self.editing.is_none() {
+        if self.editing.is_none() && self.picking.is_none() {
             let focus = match self.active_terminal() {
                 Some(view) => view.focus_handle(cx),
                 None => self.focus.clone(),
@@ -211,6 +229,9 @@ impl MainView {
 
     pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         self.terminals.remove(&id);
+        let target = EditTarget::Tab(id);
+        self.editing.take_if(|editing| editing.target == target);
+        self.picking.take_if(|picking| picking.target == target);
         self.change_workspace(window, cx, |workspace| workspace.close(id));
         if !self.workspace.any_live() {
             window.remove_window();
@@ -258,21 +279,130 @@ impl MainView {
         };
         let editor = cx.new(|cx| NameEditor::new(text, window, cx));
         let events = cx.subscribe_in(&editor, window, |view, _, event, window, cx| {
-            let Some(editing) = view.editing.take() else {
-                return;
-            };
-            view.change_workspace(window, cx, |workspace| match (event, editing.target) {
-                (NameEvent::Commit(name), EditTarget::Space) => workspace.rename_space(name),
-                (NameEvent::Commit(name), EditTarget::Tab(id)) => workspace.rename_tab(id, name),
-                (NameEvent::Cancel, _) => {}
-            });
+            if let NameEvent::Commit = event {
+                view.commit_name(cx);
+            }
+            view.editing = None;
+            view.sync(window, cx);
         });
+        self.picking = None;
         self.editing = Some(Editing {
             target,
             editor,
             _events: events,
         });
-        // Renombrar desde el menú con la barra oculta: hay que poder ver el campo.
+        self.reveal_sidebar(cx);
+    }
+
+    /// Aplica el nombre que se está escribiendo y cierra el campo.
+    fn commit_name(&mut self, cx: &App) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let name = editing.editor.read(cx).text();
+        match editing.target {
+            EditTarget::Space => self.workspace.rename_space(name),
+            EditTarget::Tab(id) => self.workspace.rename_tab(id, name),
+        }
+    }
+
+    /// Cambia de Espacio. Lo que se estuviera editando pertenece al que se deja.
+    pub fn switch_space(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Workspace),
+    ) {
+        self.commit_name(cx);
+        self.picking = None;
+        let before = self.workspace.current();
+        self.change_workspace(window, cx, change);
+        let after = self.workspace.current();
+        if before != after {
+            let step = if after > before {
+                Step::Next
+            } else {
+                Step::Previous
+            };
+            let count = self.slide.map_or(0, |(_, count)| count + 1);
+            self.slide = Some((step, count));
+        }
+    }
+
+    pub fn slide(&self) -> Option<(Step, usize)> {
+        self.slide
+    }
+
+    /// Devuelve `true` si el scroll es un gesto horizontal y no debe llegar a nadie más.
+    fn swiped(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // macOS convierte Mayús+rueda en scroll horizontal; aquí significa historial.
+        if event.modifiers.shift {
+            return false;
+        }
+        let (x, y) = match event.delta {
+            ScrollDelta::Pixels(delta) => (delta.x.as_f32(), delta.y.as_f32()),
+            // Una muesca de rueda es un paso, por pequeño que sea el valor que dé el sistema.
+            ScrollDelta::Lines(delta) => {
+                let notch = |lines: f32| {
+                    if lines == 0. {
+                        0.
+                    } else {
+                        THRESHOLD * lines.signum()
+                    }
+                };
+                (notch(delta.x), notch(delta.y))
+            }
+        };
+        let now = cx.background_executor().now();
+        let (horizontal, step) = self.swipe.scroll(x, y, event.touch_phase, now);
+        if let Some(step) = step {
+            self.switch_space(window, cx, |workspace| workspace.step_space(step));
+        }
+        horizontal
+    }
+
+    pub fn pick_icon(&mut self, target: EditTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_name(cx);
+        let (name, icon) = match target {
+            EditTarget::Space => {
+                let space = self.workspace.space();
+                (space.name.clone().into(), space.icon.clone())
+            }
+            EditTarget::Tab(id) => {
+                let icon = self.workspace.tab(id).and_then(|tab| tab.icon.clone());
+                (self.label(id, cx), icon)
+            }
+        };
+        let title = format!("Icono de {name}").into();
+        let picker = cx.new(|cx| IconPicker::new(title, icon, window, cx));
+        let events = cx.subscribe_in(&picker, window, |view, _, event, window, cx| {
+            let Some(picking) = view.picking.take() else {
+                return;
+            };
+            view.change_workspace(window, cx, |workspace| match (event, picking.target) {
+                (PickerEvent::Pick(icon), EditTarget::Space) => {
+                    workspace.set_space_icon(icon.clone());
+                }
+                (PickerEvent::Pick(icon), EditTarget::Tab(id)) => {
+                    workspace.set_tab_icon(id, icon.clone());
+                }
+                (PickerEvent::Close, _) => {}
+            });
+        });
+        self.picking = Some(Picking {
+            target,
+            picker,
+            _events: events,
+        });
+        self.reveal_sidebar(cx);
+    }
+
+    pub fn icon_picker(&self) -> Option<Entity<IconPicker>> {
+        Some(self.picking.as_ref()?.picker.clone())
+    }
+
+    /// Con la barra oculta, la abre flotando: hace falta para ver lo que se edita.
+    fn reveal_sidebar(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.sidebar_visible {
             self.set_overlay(Overlay::Open, cx);
         }
@@ -357,7 +487,7 @@ impl MainView {
     }
 
     fn close_overlay(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_none() && !cx.has_active_drag() {
+        if self.editing.is_none() && self.picking.is_none() && !cx.has_active_drag() {
             self.set_overlay(Overlay::Closing, cx);
         }
     }
@@ -396,7 +526,14 @@ impl Render for MainView {
         let pointer = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                let moved = view.clone();
+                let (moved, scrolled) = (view.clone(), view.clone());
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase.capture()
+                        && scrolled.update(cx, |view, cx| view.swiped(event, window, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase.capture() {
                         moved.update(cx, |view, cx| view.pointer_moved(event, cx));
@@ -417,7 +554,13 @@ impl Render for MainView {
             .items_center()
             .justify_center()
             .text_size(px(12.))
+            .gap(px(7.))
             .text_color(theme::hsla(theme::MUTED))
+            // Sin la barra a la vista, aquí se sabe en qué Espacio se está.
+            .children(
+                (!self.workspace.sidebar_visible)
+                    .then(|| space_mark(self.workspace.space(), px(13.), 1.)),
+            )
             .child(div().truncate().child(self.title(cx)));
         let content = match self.active_terminal() {
             Some(terminal) => div().flex_1().min_h_0().child(terminal.clone()),
@@ -474,17 +617,25 @@ impl Render for MainView {
                 view.toggle_sidebar(window, cx);
             }))
             .on_action(cx.listener(|view, _: &NextSpace, window, cx| {
-                view.change_workspace(window, cx, |workspace| workspace.cycle_space(true));
+                view.switch_space(window, cx, |workspace| workspace.cycle_space(true));
             }))
             .on_action(cx.listener(|view, _: &PreviousSpace, window, cx| {
-                view.change_workspace(window, cx, |workspace| workspace.cycle_space(false));
+                view.switch_space(window, cx, |workspace| workspace.cycle_space(false));
             }))
             .on_action(cx.listener(|view, _: &AddSpace, window, cx| {
-                view.change_workspace(window, cx, Workspace::add_space);
+                view.switch_space(window, cx, Workspace::add_space);
                 view.edit(EditTarget::Space, window, cx);
             }))
             .on_action(cx.listener(|view, _: &RenameSpace, window, cx| {
                 view.edit(EditTarget::Space, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ChangeSpaceIcon, window, cx| {
+                view.pick_icon(EditTarget::Space, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ChangeTerminalIcon, window, cx| {
+                if let Some(id) = view.workspace.space().active() {
+                    view.pick_icon(EditTarget::Tab(id), window, cx);
+                }
             }))
             .on_action(cx.listener(|view, _: &RecolorSpace, window, cx| {
                 view.change_workspace(window, cx, Workspace::recolor_space);
@@ -513,7 +664,10 @@ impl Render for MainView {
 mod tests {
     use std::{fs, path::PathBuf, time::Instant};
 
-    use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point};
+    use gpui::{
+        EntityInputHandler, Modifiers, MouseButton, Point, TestAppContext, TouchPhase,
+        VisualTestContext, point,
+    };
 
     use super::*;
     use crate::{app::bind_keys, sidebar::workspace::Space};
@@ -837,5 +991,122 @@ mod tests {
         cx.simulate_keystrokes("cmd-s");
         assert_eq!(overlay(&view, cx), Overlay::Hidden);
         view.read_with(cx, |view, _| assert!(view.workspace.sidebar_visible));
+    }
+
+    fn swipe(cx: &mut VisualTestContext, x: f32) {
+        let event = |phase, x| ScrollEvent {
+            position: point(px(500.), px(300.)),
+            delta: ScrollDelta::Pixels(point(px(x), px(0.))),
+            touch_phase: phase,
+            ..Default::default()
+        };
+        cx.simulate_event(event(TouchPhase::Started, 0.));
+        for _ in 0..6 {
+            cx.simulate_event(event(TouchPhase::Moved, x / 6.));
+        }
+        cx.simulate_event(event(TouchPhase::Ended, 0.));
+    }
+
+    fn space(view: &Entity<MainView>, cx: &mut VisualTestContext) -> usize {
+        view.read_with(cx, |view, _| view.workspace.current())
+    }
+
+    #[gpui::test]
+    fn horizontal_scroll_switches_space(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("gesto", PINNED, cx);
+        swipe(cx, -150.);
+        assert_eq!(space(&view, cx), 1);
+        swipe(cx, -150.);
+        assert_eq!(space(&view, cx), 1, "no da la vuelta");
+        swipe(cx, 150.);
+        assert_eq!(space(&view, cx), 0);
+
+        let wheel = |modifiers| ScrollEvent {
+            position: point(px(500.), px(300.)),
+            delta: ScrollDelta::Lines(point(-0.1, 0.)),
+            modifiers,
+            ..Default::default()
+        };
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.simulate_event(wheel(Modifiers::shift()));
+        assert_eq!(space(&view, cx), 0, "con Mayús es historial");
+        cx.simulate_event(wheel(Modifiers::default()));
+        assert_eq!(space(&view, cx), 1);
+    }
+
+    #[gpui::test]
+    fn switching_space_while_renaming_keeps_the_name_in_its_space(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("renombrar-gesto", PINNED, cx);
+        cx.dispatch_action(RenameSpace);
+        cx.simulate_input("Casa");
+        swipe(cx, -150.);
+        view.read_with(cx, |view, _| {
+            let names: Vec<_> = view
+                .workspace
+                .spaces()
+                .iter()
+                .map(|space| &space.name)
+                .collect();
+            assert_eq!(names, ["Casa", "Dos"]);
+            assert!(view.editing.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn icons_are_picked_saved_and_removed(cx: &mut TestAppContext) {
+        let (view, cx, path) = open("iconos", PINNED, cx);
+        cx.simulate_keystrokes("cmd-1");
+        let icon = |view: &Entity<MainView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.workspace.tab(0).unwrap().icon.clone())
+        };
+        // El icono de la fila activa abre el selector sin activar ni renombrar nada más.
+        cx.simulate_click(point(px(24.), px(87.)), Modifiers::default());
+        let picker = view
+            .read_with(cx, |view, _| view.icon_picker())
+            .expect("selector");
+        picker.update_in(cx, |picker, window, cx| {
+            picker.replace_text_in_range(None, "a", window, cx);
+        });
+        assert_eq!(icon(&view, cx), None, "una letra no es un icono");
+        picker.update_in(cx, |picker, window, cx| {
+            picker.replace_text_in_range(None, "🚀", window, cx);
+        });
+        assert_eq!(icon(&view, cx).as_deref(), Some("🚀"));
+        view.read_with(cx, |view, _| assert!(view.picking.is_none()));
+        wait_until(cx, |_| {
+            fs::read_to_string(&path).is_ok_and(|text| text.contains("icon = \"🚀\""))
+        });
+
+        cx.dispatch_action(ChangeTerminalIcon);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(icon(&view, cx).as_deref(), Some("🚀"));
+        view.read_with(cx, |view, _| assert!(view.picking.is_none()));
+
+        cx.dispatch_action(ChangeSpaceIcon);
+        let picker = view.read_with(cx, |view, _| view.icon_picker()).unwrap();
+        picker.update(cx, |_, cx| cx.emit(PickerEvent::Pick(Some("house".into()))));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.workspace.space().icon.as_deref(), Some("house"));
+        });
+        // Al terminar, el teclado vuelve al terminal.
+        cx.simulate_input("vuelta");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).text(cx).contains("vuelta")
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn closing_a_terminal_closes_its_editors(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("cerrar-editando", "", cx);
+        cx.simulate_keystrokes("cmd-t");
+        cx.dispatch_action(ChangeTerminalIcon);
+        view.update_in(cx, |view, window, cx| view.close_tab(1, window, cx));
+        view.read_with(cx, |view, _| assert!(view.picking.is_none()));
+        cx.dispatch_action(RenameTerminal);
+        cx.simulate_keystrokes("cmd-t");
+        view.update_in(cx, |view, window, cx| view.close_tab(0, window, cx));
+        view.read_with(cx, |view, _| assert!(view.editing.is_none()));
     }
 }

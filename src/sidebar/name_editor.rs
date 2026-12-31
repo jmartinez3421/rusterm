@@ -11,7 +11,7 @@ use gpui::{
 use crate::{app::Paste, theme};
 
 pub enum NameEvent {
-    Commit(String),
+    Commit,
     Cancel,
 }
 
@@ -41,8 +41,12 @@ impl NameEditor {
         }
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     fn commit(&mut self, cx: &mut Context<Self>) {
-        cx.emit(NameEvent::Commit(self.text.clone()));
+        cx.emit(NameEvent::Commit);
     }
 
     fn insert(&mut self, text: &str, composing: bool, cx: &mut Context<Self>) {

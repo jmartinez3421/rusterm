@@ -30,6 +30,8 @@ struct SpaceFile {
     name: String,
     #[serde(default)]
     color: SpaceColor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
     #[serde(default, rename = "pin", skip_serializing_if = "Vec::is_empty")]
     pins: Vec<PinFile>,
 }
@@ -41,12 +43,15 @@ struct PinFile {
     cwd: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
 }
 
 fn to_toml(workspace: &Workspace) -> anyhow::Result<String> {
     let spaces = workspace.spaces().iter().map(|space| SpaceFile {
         name: space.name.clone(),
         color: space.color,
+        icon: space.icon.clone(),
         pins: space
             .pins
             .iter()
@@ -54,6 +59,7 @@ fn to_toml(workspace: &Workspace) -> anyhow::Result<String> {
                 name: tab.name.clone(),
                 cwd: tab.cwd.clone(),
                 command: tab.command.clone(),
+                icon: tab.icon.clone(),
             })
             .collect(),
     });
@@ -68,6 +74,7 @@ fn from_toml(text: &str) -> anyhow::Result<Workspace> {
     let file: StateFile = toml::from_str(text)?;
     let spaces = file.spaces.into_iter().map(|space| {
         let mut loaded = Space::new(space.name, space.color);
+        loaded.icon = space.icon;
         loaded.pins = space
             .pins
             .into_iter()
@@ -75,6 +82,7 @@ fn from_toml(text: &str) -> anyhow::Result<Workspace> {
                 name: pin.name,
                 cwd: pin.cwd,
                 command: pin.command,
+                icon: pin.icon,
                 ..Default::default()
             })
             .collect();
@@ -182,6 +190,8 @@ mod tests {
         let mut workspace = Workspace::default();
         let id = workspace.open(None);
         workspace.pin(id, "api \"ñ\"".into(), Some("/srv/mi api".into()));
+        workspace.set_tab_icon(id, Some("🚀".into()));
+        workspace.set_space_icon(Some("house".into()));
         workspace.open(None);
         workspace.select_space(1);
         workspace.sidebar_visible = false;
@@ -194,6 +204,8 @@ mod tests {
         assert!(space.sessions.is_empty());
         assert_eq!(space.pins[0].name, "api \"ñ\"");
         assert_eq!(space.pins[0].cwd, Some("/srv/mi api".into()));
+        assert_eq!(space.pins[0].icon.as_deref(), Some("🚀"));
+        assert_eq!(space.icon.as_deref(), Some("house"));
         assert!(!space.pins[0].live);
     }
 

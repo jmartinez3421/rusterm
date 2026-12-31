@@ -686,7 +686,13 @@ impl TerminalView {
         if event.touch_phase == TouchPhase::Started {
             self.scroll_remainder = px(0.);
         }
-        self.scroll_remainder += event.delta.pixel_delta(layout.cell.height).y;
+        let delta = event.delta.pixel_delta(layout.cell.height);
+        // Con Mayús, macOS entrega la rueda como horizontal.
+        self.scroll_remainder += if event.modifiers.shift && delta.y == px(0.) {
+            delta.x
+        } else {
+            delta.y
+        };
         let lines = (self.scroll_remainder / layout.cell.height).trunc();
         if lines == 0. {
             return;

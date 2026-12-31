@@ -17,7 +17,7 @@ use crate::{
     autocomplete::{Autocomplete, Engine},
     config::Config,
     main_view::MainView,
-    sidebar::store::Store,
+    sidebar::{icon::Assets, store::Store},
     terminal::pty_session::{install_integration, launch_directory, shell_options},
     theme,
 };
@@ -33,12 +33,14 @@ actions!(
         NewTerminal,
         CloseTerminal,
         RenameTerminal,
+        ChangeTerminalIcon,
         TogglePin,
         ToggleSidebar,
         NextSpace,
         PreviousSpace,
         AddSpace,
         RenameSpace,
+        ChangeSpaceIcon,
         RecolorSpace,
         RemoveSpace,
     ]
@@ -57,117 +59,121 @@ const FONTS: [&[u8]; 4] = [
 ];
 
 pub fn run() {
-    gpui_platform::application().run(|cx: &mut App| {
-        if let Err(error) = cx
-            .text_system()
-            .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
-        {
-            log::error!("no se pudo cargar JetBrains Mono, se usará Menlo: {error:#}");
-        }
-
-        cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(|cx: &mut App| {
+            if let Err(error) = cx
+                .text_system()
+                .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
+            {
+                log::error!("no se pudo cargar JetBrains Mono, se usará Menlo: {error:#}");
             }
-        })
-        .detach();
-        let loaded = Config::load(&config_directory().join("config.toml"));
-        let mut problems: Vec<String> = Vec::new();
-        let config = loaded.unwrap_or_else(|error| {
-            problems.push(format!("{error:#}"));
-            Config::default()
-        });
-        if let Err(error) = bind_keys(&config, cx) {
-            problems.push(format!("{error:#}"));
-        }
-        if let Some(color) = config.background.rgb() {
-            theme::set_background(color);
-        }
-        let integration = config
-            .shell
-            .integration
-            .then(|| install_integration(config_directory().join("shell")))
-            .flatten();
-        let window_background = if config.background.opacity < 1. {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
-        cx.set_global(config);
 
-        cx.set_menus([
-            Menu::new("rust-term").items([MenuItem::action("Salir de rust-term", Quit)]),
-            Menu::new("Edición").items([
-                MenuItem::os_action("Copiar", Copy, OsAction::Copy),
-                MenuItem::os_action("Pegar", Paste, OsAction::Paste),
-                MenuItem::os_action("Seleccionar todo", SelectAll, OsAction::SelectAll),
-            ]),
-            Menu::new("Terminal").items([
-                MenuItem::action("Nueva terminal", NewTerminal),
-                MenuItem::action("Fijar o soltar", TogglePin),
-                MenuItem::action("Renombrar", RenameTerminal),
-                MenuItem::separator(),
-                MenuItem::action("Cerrar", CloseTerminal),
-            ]),
-            Menu::new("Espacio").items([
-                MenuItem::action("Nuevo Espacio", AddSpace),
-                MenuItem::action("Renombrar", RenameSpace),
-                MenuItem::action("Cambiar color", RecolorSpace),
-                MenuItem::action("Eliminar", RemoveSpace),
-                MenuItem::separator(),
-                MenuItem::action("Siguiente", NextSpace),
-                MenuItem::action("Anterior", PreviousSpace),
-            ]),
-            Menu::new("Ventana").items([
-                MenuItem::action("Mostrar u ocultar la barra", ToggleSidebar),
-                MenuItem::action("Minimizar", Minimize),
-            ]),
-        ]);
-
-        cx.set_global(Autocomplete(Arc::new(Engine::new(
-            config_directory().join("completions"),
-        ))));
-
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(960.), px(600.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(320.), px(200.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some("rust-term".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(12.), px(11.))),
-            }),
-            window_background,
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| {
-                let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
-                let launch = launch_directory();
-                let shell = Rc::new(move |cwd: Option<&Path>| {
-                    shell_options(cwd.or(launch.as_deref()), integration.as_deref())
-                });
-                let view = MainView::new(workspace, store, shell, window, cx);
-                if !problems.is_empty() {
-                    view.report_config_error(
-                        &problems.join(
-                            "
-",
-                        ),
-                        window,
-                        cx,
-                    );
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
                 }
-                view
             })
-        })
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+            .detach();
+            let loaded = Config::load(&config_directory().join("config.toml"));
+            let mut problems: Vec<String> = Vec::new();
+            let config = loaded.unwrap_or_else(|error| {
+                problems.push(format!("{error:#}"));
+                Config::default()
+            });
+            if let Err(error) = bind_keys(&config, cx) {
+                problems.push(format!("{error:#}"));
+            }
+            if let Some(color) = config.background.rgb() {
+                theme::set_background(color);
+            }
+            let integration = config
+                .shell
+                .integration
+                .then(|| install_integration(config_directory().join("shell")))
+                .flatten();
+            let window_background = if config.background.opacity < 1. {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            };
+            cx.set_global(config);
+
+            cx.set_menus([
+                Menu::new("rust-term").items([MenuItem::action("Salir de rust-term", Quit)]),
+                Menu::new("Edición").items([
+                    MenuItem::os_action("Copiar", Copy, OsAction::Copy),
+                    MenuItem::os_action("Pegar", Paste, OsAction::Paste),
+                    MenuItem::os_action("Seleccionar todo", SelectAll, OsAction::SelectAll),
+                ]),
+                Menu::new("Terminal").items([
+                    MenuItem::action("Nueva terminal", NewTerminal),
+                    MenuItem::action("Fijar o soltar", TogglePin),
+                    MenuItem::action("Renombrar", RenameTerminal),
+                    MenuItem::action("Cambiar icono…", ChangeTerminalIcon),
+                    MenuItem::separator(),
+                    MenuItem::action("Cerrar", CloseTerminal),
+                ]),
+                Menu::new("Espacio").items([
+                    MenuItem::action("Nuevo Espacio", AddSpace),
+                    MenuItem::action("Renombrar", RenameSpace),
+                    MenuItem::action("Cambiar icono…", ChangeSpaceIcon),
+                    MenuItem::action("Cambiar color", RecolorSpace),
+                    MenuItem::action("Eliminar", RemoveSpace),
+                    MenuItem::separator(),
+                    MenuItem::action("Siguiente", NextSpace),
+                    MenuItem::action("Anterior", PreviousSpace),
+                ]),
+                Menu::new("Ventana").items([
+                    MenuItem::action("Mostrar u ocultar la barra", ToggleSidebar),
+                    MenuItem::action("Minimizar", Minimize),
+                ]),
+            ]);
+
+            cx.set_global(Autocomplete(Arc::new(Engine::new(
+                config_directory().join("completions"),
+            ))));
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(960.), px(600.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(320.), px(200.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("rust-term".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(12.), px(11.))),
+                }),
+                window_background,
+                ..Default::default()
+            };
+            cx.open_window(options, move |window, cx| {
+                cx.new(|cx| {
+                    let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
+                    let launch = launch_directory();
+                    let shell = Rc::new(move |cwd: Option<&Path>| {
+                        shell_options(cwd.or(launch.as_deref()), integration.as_deref())
+                    });
+                    let view = MainView::new(workspace, store, shell, window, cx);
+                    if !problems.is_empty() {
+                        view.report_config_error(
+                            &problems.join(
+                                "
+",
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                    view
+                })
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }
 
 /// Atajos que se pueden cambiar en `[keys]` de `config.toml`.

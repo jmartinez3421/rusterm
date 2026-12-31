@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::swipe::Step;
+
 pub type TabId = u64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +46,8 @@ pub struct Tab {
     pub name: String,
     pub cwd: Option<PathBuf>,
     pub command: Option<String>,
+    /// Nombre de un icono incluido o un emoji.
+    pub icon: Option<String>,
     /// Tiene un shell en marcha. Las sesiones siempre; los pines, desde que se activan.
     pub live: bool,
 }
@@ -52,6 +56,7 @@ pub struct Tab {
 pub struct Space {
     pub name: String,
     pub color: SpaceColor,
+    pub icon: Option<String>,
     pub pins: Vec<Tab>,
     pub sessions: Vec<Tab>,
     active: Option<TabId>,
@@ -270,6 +275,26 @@ impl Workspace {
         }
     }
 
+    pub fn set_tab_icon(&mut self, id: TabId, icon: Option<String>) {
+        let space = self.space_mut();
+        if let Some((section, index)) = space.locate(id) {
+            space.section_mut(section)[index].icon = icon;
+        }
+    }
+
+    pub fn set_space_icon(&mut self, icon: Option<String>) {
+        self.space_mut().icon = icon;
+    }
+
+    /// Pasa al Espacio de al lado sin dar la vuelta: con un gesto, saltar del último al primero
+    /// desorienta.
+    pub fn step_space(&mut self, step: Step) {
+        self.current = match step {
+            Step::Next => (self.current + 1).min(self.spaces.len() - 1),
+            Step::Previous => self.current.saturating_sub(1),
+        };
+    }
+
     pub fn select_space(&mut self, index: usize) {
         if index < self.spaces.len() {
             self.current = index;
@@ -433,6 +458,26 @@ mod tests {
             workspace.unpin(id);
         }
         assert!(!workspace.remove_space());
+    }
+
+    #[test]
+    fn icons_survive_pinning() {
+        let mut workspace = workspace();
+        workspace.set_tab_icon(3, Some("rocket".into()));
+        workspace.pin(3, "api".into(), None);
+        assert_eq!(workspace.tab(3).unwrap().icon.as_deref(), Some("rocket"));
+        workspace.unpin(3);
+        assert_eq!(workspace.tab(3).unwrap().icon.as_deref(), Some("rocket"));
+    }
+
+    #[test]
+    fn stepping_stops_at_the_ends() {
+        let mut workspace = workspace();
+        workspace.step_space(Step::Previous);
+        assert_eq!(workspace.current(), 0);
+        workspace.step_space(Step::Next);
+        workspace.step_space(Step::Next);
+        assert_eq!(workspace.current(), 1);
     }
 
     #[test]
