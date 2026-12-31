@@ -91,6 +91,11 @@ fn is_marked<T>(term: &Term<T>, line: i32, column: usize) -> bool {
     term.grid()[Line(line)][Column(column)].flags.contains(MARK)
 }
 
+fn is_blank<T>(term: &Term<T>, line: i32) -> bool {
+    let row = &term.grid()[Line(line)];
+    (0..term.columns()).all(|column| row[Column(column)].c == ' ')
+}
+
 /// Fila marcada en `column` más cercana, de `line` hacia arriba.
 fn find_up<T>(term: &Term<T>, line: i32, column: usize) -> Option<i32> {
     let top = term.topmost_line().0.max(line - MAX_PROMPT_ROWS);
@@ -185,6 +190,10 @@ pub fn prompts<T>(term: &Term<T>, top: i32, bottom: i32) -> Vec<Prompt> {
         while last < term.bottommost_line().0 && wraps(last) {
             last += 1;
         }
+        // Con una fila en blanco encima, también la de debajo, que ya será suya al ejecutarse.
+        if last < term.bottommost_line().0 && is_blank(term, first) && is_blank(term, last + 1) {
+            last += 1;
+        }
         prompts.push(Prompt { first, last });
     }
     prompts.retain(|prompt| prompt.last >= top && prompt.first <= bottom);
@@ -202,7 +211,7 @@ pub struct Sticky {
 }
 
 /// Filas que puede tapar como máximo una orden fija.
-const MAX_STICKY_ROWS: i32 = 4;
+const MAX_STICKY_ROWS: i32 = 5;
 
 /// Solo tras subir: al final, un programa puede estar pintando en la primera fila.
 pub fn sticky<T>(term: &Term<T>) -> Option<Sticky> {
@@ -422,6 +431,24 @@ mod tests {
         // Lo que se escribe puede ocupar varias filas, con el cursor en la primera.
         shell.feed("123456789 123456789 123\x1b[5;4H");
         assert_eq!(visible(&shell, 0, 5).last(), Some(&(4, 5)));
+    }
+
+    #[test]
+    fn the_blank_row_below_is_included_only_if_there_is_one_above() {
+        let mut shell = Shell::new(100);
+        shell.prompt();
+        assert_eq!(visible(&shell, 0, 5), [(0, 0)]);
+
+        let mut shell = Shell::new(100);
+        shell.feed("\x1b]133;A\x07\r\n$ \x1b]133;B\x07ls");
+        assert_eq!(visible(&shell, 0, 5), [(0, 2)]);
+        shell.feed("\r\n\n\x1b]133;C\x07a");
+        assert_eq!(visible(&shell, 0, 5), [(0, 2)], "no cambia al ejecutar");
+
+        // Una lista de opciones debajo no es parte de lo escrito.
+        let mut shell = Shell::new(100);
+        shell.feed("\x1b]133;A\x07\r\n$ \x1b]133;B\x07ls\r\nopciones\x1b[2;5H");
+        assert_eq!(visible(&shell, 0, 5), [(0, 1)]);
     }
 
     #[test]

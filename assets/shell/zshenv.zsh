@@ -38,14 +38,17 @@ if [[ -o interactive && -n $_rusterm_key ]]; then
   # y eso borra las que hubiera en la pantalla. Se repasa cada vez por si un tema lo ha rehecho.
   _rusterm_prompt() {
     local start=$'%{\e]133;A\a%}' end=$'%{\e]133;B\a%}' gap=$'\n'
+    # Baja y vuelve a subir sin cambiar de columna: así siempre queda una fila libre debajo.
+    local below=$'%{\eD\eM%}'
     # Otra fila en blanco después de la línea, si el prompt no empieza ya por una.
     [[ $PS1 == $'\n'* ]] && gap=
-    [[ -o prompt_percent && $PS1 != *"$start"* ]] && PS1=$start$gap$PS1$end
+    [[ -o prompt_percent && $PS1 != *"$start"* ]] && PS1=$start$gap$PS1$below$end
     return 0
   }
   _rusterm_preexec() {
     [[ $1 == (clear|reset) ]] && _rusterm_gap=
-    builtin print -rn -- $'\e]133;C\a' > $TTY
+    # Una fila en blanco bajo lo escrito, como la que lleva encima.
+    builtin print -rn -- $'\n\e]133;C\a' > $TTY
   }
   _rusterm_line_init() {
     typeset -g _rusterm_last=
