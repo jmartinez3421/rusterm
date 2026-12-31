@@ -122,6 +122,10 @@ opacity = 0.9
 
 ## Novedades
 
+### 0.2.2 · 31 de diciembre de 2026
+
+- Lo que escribes se distingue por el color de la letra, en azul claro, en lugar de por un fondo.
+
 ### 0.2.1 · 31 de diciembre de 2026
 
 - La franja de cada orden es simétrica: lleva una fila en blanco encima y otra debajo.
