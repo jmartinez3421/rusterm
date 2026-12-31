@@ -65,6 +65,7 @@ pub struct Snapshot {
     pub cursor: Option<Cursor>,
     /// Celdas vacías desde el cursor hacia la derecha: el sitio que hay para una sugerencia.
     pub free_cells: usize,
+    pub display_offset: usize,
 }
 
 /// Copia lo visible. Se llama con `Term` bloqueado, así que no hace nada más que copiar.
@@ -206,6 +207,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
         background,
         cursor,
         free_cells,
+        display_offset: content.display_offset,
     }
 }
 
@@ -305,7 +307,7 @@ mod tests {
                 color: theme::FOREGROUND
             }]
         );
-        assert_eq!(shot.rows[0].runs[0].fg, theme::BACKGROUND);
+        assert_eq!(shot.rows[0].runs[0].fg, theme::background());
 
         let mut term = term("\x1b[?25labcd");
         let mut selection = Selection::new(
@@ -333,7 +335,7 @@ mod tests {
         assert_eq!((cursor.line, cursor.col, cursor.cells), (0, 0, 1));
         assert_eq!(cursor.shape, CursorShape::Block);
         assert_eq!(shot.rows[0].runs[0].text, "a");
-        assert_eq!(shot.rows[0].runs[0].fg, theme::BACKGROUND);
+        assert_eq!(shot.rows[0].runs[0].fg, theme::background());
 
         let shot = snapshot(&term, false);
         assert_eq!(shot.cursor.unwrap().shape, CursorShape::HollowBlock);

@@ -1,0 +1,26 @@
+# ~/.config/rust-term/config.toml
+# Todo es opcional: estos son los valores por defecto, salvo donde se indica.
+
+# Editor para Cmd+clic. Por defecto, el primero instalado de Zed, Cursor, VS Code o WebStorm.
+# editor = "code -g {file}:{line}:{col}"
+# editor = "webstorm --line {line} {file}"
+# editor = "$EDITOR +{line} {file}"   # en una terminal nueva
+
+[font]
+family = "JetBrains Mono"
+size = 13.0
+
+[background]
+color = "#14161b"
+opacity = 1.0        # menos de 1 deja ver lo de detrás, desenfocado
+
+[shell]
+integration = true   # sugerencias en zsh
+
+[keys]
+new_terminal = "cmd-t"
+close_terminal = "cmd-w"
+toggle_pin = "cmd-d"
+toggle_sidebar = "cmd-s"
+next_space = "cmd-alt-right"
+previous_space = "cmd-alt-left"

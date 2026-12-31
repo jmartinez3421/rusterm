@@ -9,14 +9,17 @@ use std::{
 
 use gpui::{
     Action, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, OsAction, TaskExt,
-    TitlebarOptions, WindowBounds, WindowOptions, actions, point, px, size,
+    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px,
+    size,
 };
 
 use crate::{
     autocomplete::{Autocomplete, Engine},
+    config::Config,
     main_view::MainView,
     sidebar::store::Store,
     terminal::pty_session::{install_integration, launch_directory, shell_options},
+    theme,
 };
 
 actions!(
@@ -69,7 +72,30 @@ pub fn run() {
             }
         })
         .detach();
-        bind_keys(cx);
+        let loaded = Config::load(&config_directory().join("config.toml"));
+        let mut problems: Vec<String> = Vec::new();
+        let config = loaded.unwrap_or_else(|error| {
+            problems.push(format!("{error:#}"));
+            Config::default()
+        });
+        if let Err(error) = bind_keys(&config, cx) {
+            problems.push(format!("{error:#}"));
+        }
+        if let Some(color) = config.background.rgb() {
+            theme::set_background(color);
+        }
+        let integration = config
+            .shell
+            .integration
+            .then(|| install_integration(config_directory().join("shell")))
+            .flatten();
+        let window_background = if config.background.opacity < 1. {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
+        cx.set_global(config);
+
         cx.set_menus([
             Menu::new("rust-term").items([MenuItem::action("Salir de rust-term", Quit)]),
             Menu::new("Edición").items([
@@ -115,17 +141,28 @@ pub fn run() {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(11.))),
             }),
+            window_background,
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
+        cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
                 let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
                 let launch = launch_directory();
-                let integration = install_integration(config_directory().join("shell"));
                 let shell = Rc::new(move |cwd: Option<&Path>| {
                     shell_options(cwd.or(launch.as_deref()), integration.as_deref())
                 });
-                MainView::new(workspace, store, shell, window, cx)
+                let view = MainView::new(workspace, store, shell, window, cx);
+                if !problems.is_empty() {
+                    view.report_config_error(
+                        &problems.join(
+                            "
+",
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                view
             })
         })
         .detach_and_log_err(cx);
@@ -133,33 +170,112 @@ pub fn run() {
     });
 }
 
-pub fn bind_keys(cx: &mut App) {
+/// Atajos que se pueden cambiar en `[keys]` de `config.toml`.
+pub const SHORTCUTS: [(&str, &str); 6] = [
+    ("new_terminal", "cmd-t"),
+    ("close_terminal", "cmd-w"),
+    ("toggle_pin", "cmd-d"),
+    ("toggle_sidebar", "cmd-s"),
+    ("next_space", "cmd-alt-right"),
+    ("previous_space", "cmd-alt-left"),
+];
+
+fn shortcut_action(name: &str) -> Option<Box<dyn Action>> {
+    Some(match name {
+        "new_terminal" => Box::new(NewTerminal),
+        "close_terminal" => Box::new(CloseTerminal),
+        "toggle_pin" => Box::new(TogglePin),
+        "toggle_sidebar" => Box::new(ToggleSidebar),
+        "next_space" => Box::new(NextSpace),
+        "previous_space" => Box::new(PreviousSpace),
+        _ => return None,
+    })
+}
+
+/// Registra los atajos. Los que no se entienden se quedan como estaban y se devuelven en el error.
+pub fn bind_keys(config: &Config, cx: &mut App) -> anyhow::Result<()> {
+    const NUMBERS: [&str; 9] = [
+        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
+    ];
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-t", NewTerminal, None),
-        KeyBinding::new("cmd-w", CloseTerminal, None),
-        KeyBinding::new("cmd-d", TogglePin, None),
-        KeyBinding::new("cmd-s", ToggleSidebar, None),
-        KeyBinding::new("cmd-alt-right", NextSpace, None),
-        KeyBinding::new("cmd-alt-left", PreviousSpace, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-c", Copy, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("cmd-a", SelectAll, None),
     ]);
-    const NUMBERS: [&str; 9] = [
-        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9",
-    ];
     cx.bind_keys(
         NUMBERS
             .iter()
             .enumerate()
             .map(|(index, keys)| KeyBinding::new(keys, ActivateTab(index), None)),
     );
+
+    let mut mistakes: Vec<String> = config
+        .keys
+        .keys()
+        .filter(|name| shortcut_action(name).is_none())
+        .map(|name| format!("no existe la acción \"{name}\""))
+        .collect();
+    for (name, default) in SHORTCUTS {
+        let load = |keys: &str, cx: &App| {
+            let action = shortcut_action(name)?;
+            KeyBinding::load(keys, action, None, false, None, cx).ok()
+        };
+        let chosen = config.keys.get(name);
+        let binding = chosen.and_then(|keys| load(keys, cx));
+        if let Some(keys) = chosen
+            && binding.is_none()
+        {
+            mistakes.push(format!("no se entiende el atajo \"{keys}\" de {name}"));
+        }
+        cx.bind_keys(binding.or_else(|| load(default, cx)));
+    }
+    anyhow::ensure!(mistakes.is_empty(), "[keys]: {}", mistakes.join("; "));
+    Ok(())
 }
 
 /// `~/.config/rust-term`, para el estado y la configuración.
 fn config_directory() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     home.unwrap_or_default().join(".config/rust-term")
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn wrong_shortcuts_are_reported_and_the_rest_still_apply(cx: &mut TestAppContext) {
+        let config = Config {
+            keys: [
+                ("new_terminal", "cmd-n"),
+                ("nada", "cmd-x"),
+                ("toggle_pin", "foo-bar"),
+            ]
+            .map(|(name, keys)| (name.to_owned(), keys.to_owned()))
+            .into(),
+            ..Default::default()
+        };
+        cx.update(|cx| {
+            let error = bind_keys(&config, cx).unwrap_err().to_string();
+            assert!(
+                error.contains("nada") && error.contains("toggle_pin"),
+                "{error}"
+            );
+            let keys = |action: &dyn Action| -> Vec<String> {
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                keymap
+                    .bindings_for_action(action)
+                    .map(|binding| format!("{:?}", binding.keystrokes()[0].inner().key))
+                    .collect()
+            };
+            assert_eq!(keys(&NewTerminal), ["\"n\""]);
+            assert_eq!(keys(&TogglePin), ["\"d\""]);
+        });
+        cx.update(|cx| assert!(bind_keys(&Config::default(), cx).is_ok()));
+    }
 }

@@ -14,6 +14,7 @@ use crate::{
         ActivateTab, AddSpace, CloseTerminal, Minimize, NewTerminal, NextSpace, PreviousSpace,
         RecolorSpace, RemoveSpace, RenameSpace, RenameTerminal, TogglePin, ToggleSidebar,
     },
+    config::Config,
     sidebar::{
         SIDEBAR_WIDTH,
         name_editor::{NameEditor, NameEvent},
@@ -164,6 +165,12 @@ impl MainView {
             &view,
             window,
             move |main, _, event, window, cx| match event {
+                TerminalEvent::Run(command) => {
+                    main.new_terminal(window, cx);
+                    if let Some(view) = main.active_terminal() {
+                        view.read(cx).run(command, cx);
+                    }
+                }
                 TerminalEvent::Exited => main.close_tab(id, window, cx),
                 TerminalEvent::LabelChanged => {
                     main.update_title(window, cx);
@@ -275,6 +282,17 @@ impl MainView {
     pub fn editor_for(&self, target: EditTarget) -> Option<Entity<NameEditor>> {
         let editing = self.editing.as_ref()?;
         (editing.target == target).then(|| editing.editor.clone())
+    }
+
+    /// Avisa de un problema con `config.toml`. La app sigue con los valores por defecto.
+    pub fn report_config_error(&self, detail: &str, window: &mut Window, cx: &mut Context<Self>) {
+        drop(window.prompt(
+            PromptLevel::Warning,
+            "Hay un error en config.toml",
+            Some(detail),
+            &["Entendido"],
+            cx,
+        ));
     }
 
     fn remove_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -421,7 +439,7 @@ impl Render for MainView {
             .relative()
             .size_full()
             .flex()
-            .bg(theme::hsla(theme::BACKGROUND))
+            .bg(theme::hsla(theme::background()).opacity(Config::get(cx).background.opacity))
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &NewTerminal, window, cx| {
                 view.new_terminal(window, cx);
@@ -514,7 +532,7 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Entity<MainView>, &'a mut VisualTestContext, PathBuf) {
         cx.executor().allow_parking();
-        cx.update(bind_keys);
+        cx.update(|cx| bind_keys(&Config::default(), cx).unwrap());
         let path = state_path(name);
         if !state.is_empty() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();

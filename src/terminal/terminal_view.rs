@@ -12,9 +12,10 @@ use alacritty_terminal::{
 };
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, Size, Styled, Subscription, Task, TouchPhase, UTF16Selection, Window, div, px,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, PromptLevel, Render, ScrollEvent, Size, Styled, Subscription,
+    Task, TouchPhase, UTF16Selection, Window, div, px,
 };
 
 use super::{
@@ -25,6 +26,8 @@ use super::{
 use crate::{
     app::{Copy, Paste, SelectAll},
     autocomplete::{Autocomplete, Candidates, Engine},
+    config::Config,
+    links::{Link, Probe, Target, editor},
     theme,
 };
 
@@ -78,12 +81,16 @@ impl GridLayout {
 pub enum TerminalEvent {
     Exited,
     LabelChanged,
+    /// Abrir otra terminal con esta orden.
+    Run(String),
 }
 
 /// Texto gris a la derecha del cursor y lo necesario para calcularlo.
 #[derive(Default)]
 struct Suggestion {
     input: Option<String>,
+    /// Última orden ejecutada y dónde.
+    executed: Option<(String, PathBuf)>,
     rest: Option<String>,
     /// Se está viendo: solo entonces se puede aceptar o descartar.
     visible: bool,
@@ -109,6 +116,9 @@ pub struct TerminalView {
     scroll_remainder: Pixels,
     error: Option<String>,
     suggestion: Suggestion,
+    /// Lo que se abriría con Cmd+clic, ya comprobado.
+    link: Option<Link>,
+    link_task: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -126,6 +136,8 @@ impl TerminalView {
         let focus = cx.focus_handle();
         let subscriptions = [
             cx.observe(&session, |view, session, cx| {
+                // El contenido puede haberse movido bajo el puntero.
+                view.clear_link(cx);
                 if session.read(cx).reads_grid() {
                     view.update_input(cx);
                 }
@@ -156,6 +168,8 @@ impl TerminalView {
             scroll_remainder: px(0.),
             error: None,
             suggestion: Suggestion::default(),
+            link: None,
+            link_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -234,14 +248,20 @@ impl TerminalView {
                 self.scan(cx);
             }
             SessionEvent::LineChanged => self.update_input(cx),
-            SessionEvent::CommandStarted => {
-                if let Some((engine, cwd, input)) = self.command(cx) {
-                    engine.record(&cwd, &input);
+            SessionEvent::CommandStarted(command) => {
+                let command = command.clone().or_else(|| self.suggestion.input.clone());
+                self.suggestion.executed = command.zip(self.cwd(cx));
+                if let Some((engine, (command, cwd))) =
+                    Self::engine(cx).zip(self.suggestion.executed.as_ref())
+                {
+                    engine.record(cwd, command);
                 }
             }
             SessionEvent::CommandNotFound => {
-                if let Some((engine, cwd, input)) = self.command(cx) {
-                    engine.forget(&cwd, &input);
+                if let Some((engine, (command, cwd))) =
+                    Self::engine(cx).zip(self.suggestion.executed.take())
+                {
+                    engine.forget(&cwd, &command);
                 }
             }
             SessionEvent::Bell => window.play_system_bell(),
@@ -252,15 +272,9 @@ impl TerminalView {
         Some(cx.try_global::<Autocomplete>()?.0.clone())
     }
 
-    /// Última línea escrita y dónde.
-    fn command(&self, cx: &App) -> Option<(Arc<Engine>, PathBuf, String)> {
-        let input = self.suggestion.input.clone()?;
-        Some((Self::engine(cx)?, self.cwd(cx)?, input))
-    }
-
     fn update_input(&mut self, cx: &mut Context<Self>) {
         let Some(input) = self.session.read(cx).input() else {
-            // Al ejecutar se conserva `input`: es la orden que se registra en el historial.
+            // Se conserva `input`: sin integración es la orden que se registrará al ejecutar.
             self.suggestion.rest = None;
             return cx.notify();
         };
@@ -281,9 +295,11 @@ impl TerminalView {
         self.suggestion.rest = if suggestion.dismissed || self.session.read(cx).input().is_none() {
             None
         } else {
-            self.command(cx).and_then(|(engine, cwd, input)| {
-                engine.suggest(&cwd, &input, &suggestion.candidates)
-            })
+            Self::engine(cx)
+                .zip(self.cwd(cx))
+                .and_then(|(engine, cwd)| {
+                    engine.suggest(&cwd, suggestion.input.as_deref()?, &suggestion.candidates)
+                })
         };
         cx.notify();
     }
@@ -339,6 +355,111 @@ impl TerminalView {
         self.suggestion.rest = None;
         self.type_bytes(accepted.into_bytes(), cx);
         true
+    }
+
+    pub(super) fn link(&self) -> Option<&Link> {
+        self.link.as_ref()
+    }
+
+    fn clear_link(&mut self, cx: &mut Context<Self>) {
+        self.link_task = None;
+        if self.link.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers.platform {
+            self.find_link(window.mouse_position(), cx);
+        } else {
+            self.clear_link(cx);
+        }
+    }
+
+    /// Celda del historial bajo una posición de la ventana, si cae dentro de la grilla.
+    fn grid_point(&self, position: Point<Pixels>, cx: &App) -> Option<GridPoint> {
+        let layout = self.layout?;
+        if !layout.bounds.contains(&position) {
+            return None;
+        }
+        let (cell, _) = layout.cell_at(position);
+        let term = self.session.read(cx).term().lock();
+        Some(viewport_to_point(term.grid().display_offset(), cell))
+    }
+
+    /// Busca en segundo plano algo que abrir bajo el puntero.
+    fn probe(&self, point: GridPoint, cx: &Context<Self>) -> Option<Task<Option<Link>>> {
+        let probe = Probe::new(&self.session.read(cx).term().lock(), point)?;
+        let cwd = self.cwd(cx);
+        Some(cx.background_spawn(async move { probe.resolve(cwd.as_deref()) }))
+    }
+
+    fn find_link(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let point = self.grid_point(position, cx);
+        if self
+            .link
+            .as_ref()
+            .zip(point)
+            .is_some_and(|(link, point)| link.contains(point))
+        {
+            return;
+        }
+        self.clear_link(cx);
+        let Some(probe) = point.and_then(|point| self.probe(point, cx)) else {
+            return;
+        };
+        self.link_task = Some(cx.spawn(async move |view, cx| {
+            let link = probe.await;
+            // Falla solo si la terminal ya se ha cerrado.
+            let _ = view.update(cx, |view, cx| {
+                view.link = link;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Abre lo que haya bajo el puntero. No depende de que ya esté subrayado.
+    fn open_link(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let probe = self
+            .grid_point(position, cx)
+            .and_then(|point| self.probe(point, cx));
+        let Some(probe) = probe else { return };
+        let editor = Config::get(cx).editor;
+        cx.spawn_in(window, async move |view, cx| {
+            let location = match probe.await.map(|link| link.target) {
+                None => return,
+                Some(Target::Url(url)) => {
+                    let _ = cx.update(|_, cx| cx.open_url(&url));
+                    return;
+                }
+                Some(Target::File(location)) => location,
+            };
+            if let Some(command) = editor::terminal_command(editor.as_deref(), &location) {
+                let _ = view.update(cx, |_, cx| cx.emit(TerminalEvent::Run(command)));
+                return;
+            }
+            let opened = cx
+                .background_spawn(async move { editor::open(editor.as_deref(), &location) })
+                .await;
+            if let Err(error) = opened {
+                let detail = format!("{error:#}. Revisa `editor` en config.toml.");
+                let _ = cx.update(|window, cx| {
+                    drop(window.prompt(
+                        PromptLevel::Warning,
+                        "No se pudo abrir el editor",
+                        Some(&detail),
+                        &["Entendido"],
+                        cx,
+                    ));
+                });
+            }
+        })
+        .detach();
     }
 
     fn mode(&self, cx: &App) -> TermMode {
@@ -437,6 +558,9 @@ impl TerminalView {
         let (cell, side) = layout.cell_at(event.position);
         let mods = mods(event.modifiers);
 
+        if mods.cmd && event.button == MouseButton::Left {
+            return self.open_link(event.position, window, cx);
+        }
         if !mods.shift
             && let Some(button) = button_code(event.button)
             && let Some(report) =
@@ -493,6 +617,10 @@ impl TerminalView {
             return cx.notify();
         }
 
+        if event.modifiers.platform && hovered {
+            return self.find_link(event.position, cx);
+        }
+        self.clear_link(cx);
         // Puede haber otra cosa encima, como la barra flotante.
         if !hovered && self.reported_button.is_none() {
             return;
@@ -692,6 +820,7 @@ impl Render for TerminalView {
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
@@ -1058,6 +1187,19 @@ mod tests {
         cx.simulate_input("e");
         wait_for_suggestion(&view, cx, Some("cho recordado"));
         cx.simulate_keystrokes("ctrl-u");
+        wait_for_input(&view, cx, "");
+
+        // Editada por el medio y ejecutada sin volver al final: cuenta la línea completa.
+        cx.simulate_input("true b");
+        wait_for_input(&view, cx, "true b");
+        cx.simulate_keystrokes("left");
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("enter");
+        wait_for_input(&view, cx, "");
+        cx.simulate_input("true");
+        wait_for_suggestion(&view, cx, Some(" ab"));
+        cx.simulate_keystrokes("ctrl-u");
+
         cx.simulate_input("ordeninexistente");
         wait_for_input(&view, cx, "ordeninexistente");
         cx.simulate_keystrokes("enter");
@@ -1074,5 +1216,85 @@ mod tests {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.session.read(cx).input(), None);
         });
+    }
+
+    fn cmd() -> Modifiers {
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn cmd_click_opens_urls_and_nothing_else_does(cx: &mut TestAppContext) {
+        let (view, cx) = open("printf 'ver https://a.es/x ya'; cat", cx);
+        wait_for(&view, cx, "ya");
+        let url = cell_position(&view, cx, 0, 8.);
+        cx.simulate_click(url, Modifiers::default());
+        let position = cell_position(&view, cx, 0, 1.);
+        cx.simulate_click(position, cmd());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+
+        cx.simulate_mouse_move(url, None, cmd());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let link = view.link().expect("debería subrayarse");
+            assert_eq!((link.start.column.0, link.end.column.0), (4, 17));
+        });
+        cx.simulate_click(url, cmd());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.es/x"));
+
+        cx.simulate_mouse_move(url, None, Modifiers::default());
+        view.read_with(cx, |view, _| assert_eq!(view.link(), None));
+    }
+
+    #[gpui::test]
+    fn cmd_click_opens_existing_files_in_the_editor(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("rust-term-{}-editor", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        std::fs::write(folder.join("a.rs"), "").unwrap();
+        // El «editor» deja constancia de lo que recibe.
+        let editor = folder.join("editor.sh");
+        std::fs::write(&editor, "echo \"$1\" > \"$(dirname \"$0\")/abierto\"").unwrap();
+        cx.update(|cx| {
+            cx.set_global(Config {
+                editor: Some(format!("sh {} {{file}}:{{line}}:{{col}}", editor.display())),
+                ..Default::default()
+            });
+        });
+        let script = format!(
+            "cd {}; echo '  --> a.rs:15:5'; echo 'b.rs:1:1'; echo listo; cat",
+            folder.display()
+        );
+        let (view, cx) = open(&script, cx);
+        wait_for(&view, cx, "listo");
+        let start = Instant::now();
+        while view.read_with(cx, |view, cx| view.cwd(cx)) != Some(folder.clone()) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+        }
+
+        let position = cell_position(&view, cx, 1, 2.);
+        cx.simulate_mouse_move(position, None, cmd());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.link(), None, "b.rs no existe")
+        });
+
+        let position = cell_position(&view, cx, 0, 8.);
+        cx.simulate_click(position, cmd());
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("abierto"))
+                .unwrap()
+                .trim(),
+            format!("{}:15:5", folder.join("a.rs").display())
+        );
     }
 }

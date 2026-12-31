@@ -1,18 +1,17 @@
 //! Paleta ANSI y colores de la interfaz.
 
+use std::sync::OnceLock;
+
 use alacritty_terminal::{
     term::color::Colors,
     vte::ansi::{Color, NamedColor, Rgb},
 };
 use gpui::Hsla;
 
-pub const BACKGROUND: Rgb = hex(0x14161b);
+pub const DEFAULT_BACKGROUND: Rgb = hex(0x14161b);
 pub const FOREGROUND: Rgb = hex(0xd7dae0);
 pub const CURSOR: Rgb = hex(0xd7dae0);
 pub const SELECTION: Rgb = hex(0x33415c);
-pub const SIDEBAR: Rgb = hex(0x1a1d23);
-pub const HOVER: Rgb = hex(0x22262e);
-pub const ACTIVE: Rgb = hex(0x2b303a);
 pub const MUTED: Rgb = hex(0x7d8390);
 pub const GHOST: Rgb = hex(0x6e7681);
 pub const ERROR: Rgb = hex(0xf07178);
@@ -36,12 +35,47 @@ const ANSI: [Rgb; 16] = [
     hex(0xf2f4f8),
 ];
 
-const fn hex(value: u32) -> Rgb {
+pub const fn hex(value: u32) -> Rgb {
     Rgb {
         r: (value >> 16) as u8,
         g: (value >> 8) as u8,
         b: value as u8,
     }
+}
+
+/// Fondo elegido en `config.toml`. Se fija una vez, antes de abrir la ventana.
+static CUSTOM_BACKGROUND: OnceLock<Rgb> = OnceLock::new();
+
+pub fn set_background(color: Rgb) {
+    // Solo falla si ya estaba fijado.
+    let _ = CUSTOM_BACKGROUND.set(color);
+}
+
+pub fn background() -> Rgb {
+    *CUSTOM_BACKGROUND.get().unwrap_or(&DEFAULT_BACKGROUND)
+}
+
+/// Fondo aclarado hacia el color del texto, para que la interfaz siga al fondo elegido.
+fn raised(percent: u16) -> Rgb {
+    let (from, to) = (background(), FOREGROUND);
+    let mix = |a: u8, b: u8| ((a as u16 * (100 - percent) + b as u16 * percent) / 100) as u8;
+    Rgb {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+    }
+}
+
+pub fn sidebar() -> Rgb {
+    raised(4)
+}
+
+pub fn hover() -> Rgb {
+    raised(8)
+}
+
+pub fn active() -> Rgb {
+    raised(13)
 }
 
 /// Color por defecto para un índice de `Colors`: 0-255 más los nombrados a partir de 256.
@@ -67,7 +101,7 @@ pub fn palette(index: usize) -> Rgb {
                 b: gray,
             }
         }
-        _ if index == NamedColor::Background as usize => BACKGROUND,
+        _ if index == NamedColor::Background as usize => background(),
         _ if index == NamedColor::Cursor as usize => CURSOR,
         _ if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&index) => {
             dim(ANSI[index - NamedColor::DimBlack as usize])

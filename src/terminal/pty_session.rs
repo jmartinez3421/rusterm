@@ -30,7 +30,8 @@ pub enum SessionEvent {
     CwdChanged,
     /// Ha cambiado la línea que se está escribiendo, o ya no se está escribiendo ninguna.
     LineChanged,
-    CommandStarted,
+    /// Se ejecuta la línea. Sin texto si solo se conoce por la grilla.
+    CommandStarted(Option<String>),
     /// La última orden no existe.
     CommandNotFound,
     Bell,
@@ -235,8 +236,12 @@ impl PtySession {
             }
             OscMark::CommandStart => return,
             OscMark::OutputStart => {
-                if matches!(self.line, Line::Editing { .. } | Line::Grid { .. }) {
-                    cx.emit(SessionEvent::CommandStarted);
+                match &self.line {
+                    Line::Editing { text, .. } => {
+                        cx.emit(SessionEvent::CommandStarted(Some(text.clone())));
+                    }
+                    Line::Grid { .. } => cx.emit(SessionEvent::CommandStarted(None)),
+                    Line::Unknown | Line::Running => {}
                 }
                 self.line = Line::Running;
             }

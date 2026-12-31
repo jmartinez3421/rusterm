@@ -13,10 +13,7 @@ use super::{
     snapshot::{Cursor, RunStyle, snapshot},
     terminal_view::{GridLayout, TerminalView},
 };
-use crate::theme;
-
-const FONT_FAMILY: &str = "JetBrains Mono";
-const FONT_SIZE: Pixels = px(13.);
+use crate::{config::Config, theme};
 
 pub struct TerminalElement {
     view: Entity<TerminalView>,
@@ -31,6 +28,8 @@ impl TerminalElement {
 pub struct Frame {
     hitbox: Hitbox,
     fills: Vec<PaintQuad>,
+    /// Subrayado del enlace bajo el puntero.
+    underlines: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     cursor_bounds: Option<Bounds<Pixels>>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
@@ -39,21 +38,21 @@ pub struct Frame {
     line_height: Pixels,
 }
 
-fn terminal_font() -> Font {
+fn terminal_font(family: &str) -> Font {
     Font {
         // Una ligadura uniría celdas que el programa trata por separado.
         features: FontFeatures::disable_ligatures(),
         fallbacks: Some(FontFallbacks::from_fonts(vec!["Menlo".to_owned()])),
-        ..gpui::font(FONT_FAMILY)
+        ..gpui::font(family.to_owned())
     }
 }
 
-fn cell_size(font: &Font, window: &Window) -> Size<Pixels> {
+fn cell_size(font: &Font, font_size: Pixels, window: &Window) -> Size<Pixels> {
     let text = window.text_system();
     let id = text.resolve_font(font);
     // Alto exacto de la fuente: con más interlineado los marcos de los programas se cortan.
-    let height = text.ascent(id, FONT_SIZE) + text.descent(id, FONT_SIZE).abs();
-    size(text.layout_width(id, FONT_SIZE, 'm'), height.ceil())
+    let height = text.ascent(id, font_size) + text.descent(id, font_size).abs();
+    size(text.layout_width(id, font_size, 'm'), height.ceil())
 }
 
 fn text_run(len: usize, font: &Font, color: Rgb, style: RunStyle) -> TextRun {
@@ -148,14 +147,17 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Frame {
-        let font = terminal_font();
-        let layout = GridLayout::new(bounds, cell_size(&font, window));
+        let config = Config::get(cx).font;
+        let font_size = px(config.size);
+        let font = terminal_font(&config.family);
+        let layout = GridLayout::new(bounds, cell_size(&font, font_size, window));
         let cell = layout.cell;
 
         let view = self.view.read(cx);
         let focused = view.focus().is_focused(window) && window.is_window_active();
         let composing = view.composing().to_owned();
         let suggestion = view.suggestion().map(str::to_owned);
+        let link = view.link().cloned();
         let session = view.session().clone();
         let snapshot = session.update(cx, |session, _| {
             session.set_size(layout.window_size());
@@ -174,7 +176,7 @@ impl Element for TerminalElement {
         };
 
         let mut fills = Vec::new();
-        if snapshot.background != theme::BACKGROUND {
+        if snapshot.background != theme::background() {
             fills.push(fill(bounds, theme::hsla(snapshot.background)));
         }
         let mut lines = Vec::new();
@@ -191,13 +193,36 @@ impl Element for TerminalElement {
                 let width = (run.cells == run.text.chars().count()).then_some(cell.width);
                 let shaped = window.text_system().shape_line(
                     SharedString::from(run.text),
-                    FONT_SIZE,
+                    font_size,
                     &[style],
                     width,
                 );
                 lines.push((cell_bounds(line, run.col, 1).origin, shaped));
             }
         }
+
+        let underlines = link.iter().flat_map(|link| {
+            (link.start.line.0..=link.end.line.0).filter_map(|line| {
+                let row = usize::try_from(line + snapshot.display_offset as i32).ok()?;
+                let first = if line == link.start.line.0 {
+                    link.start.column.0
+                } else {
+                    0
+                };
+                let last = if line == link.end.line.0 {
+                    link.end.column.0
+                } else {
+                    layout.cols - 1
+                };
+                let area = cell_bounds(row, first, last + 1 - first);
+                let line = Bounds::new(
+                    point(area.left(), area.bottom() - px(2.)),
+                    size(area.size.width, px(1.)),
+                );
+                (row < layout.lines).then(|| fill(line, theme::hsla(theme::FOREGROUND)))
+            })
+        });
+        let underlines = underlines.collect();
 
         let cursor_bounds = snapshot
             .cursor
@@ -211,7 +236,7 @@ impl Element for TerminalElement {
                 // El primer carácter queda bajo el cursor de bloque: se pinta en negativo.
                 let first = visible.chars().next().map_or(0, char::len_utf8);
                 let under = if cursor.shape == CursorShape::Block {
-                    theme::BACKGROUND
+                    theme::background()
                 } else {
                     theme::GHOST
                 };
@@ -222,7 +247,7 @@ impl Element for TerminalElement {
                 }
                 let line = window.text_system().shape_line(
                     SharedString::from(visible),
-                    FONT_SIZE,
+                    font_size,
                     &runs,
                     Some(cell.width),
                 );
@@ -238,12 +263,12 @@ impl Element for TerminalElement {
                 let run = text_run(composing.len(), &font, theme::FOREGROUND, style);
                 let line = window.text_system().shape_line(
                     SharedString::from(composing),
-                    FONT_SIZE,
+                    font_size,
                     &[run],
                     None,
                 );
                 let area = Bounds::new(cursor.origin, size(line.width(), cell.height));
-                let background = fill(area, theme::hsla(theme::BACKGROUND));
+                let background = fill(area, theme::hsla(theme::background()));
                 (background, cursor.origin, line)
             });
 
@@ -255,6 +280,7 @@ impl Element for TerminalElement {
         Frame {
             hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
             fills,
+            underlines,
             cursor: snapshot
                 .cursor
                 .zip(cursor_bounds)
@@ -283,7 +309,12 @@ impl Element for TerminalElement {
             ElementInputHandler::new(frame.cursor_bounds.unwrap_or(bounds), self.view.clone()),
             cx,
         );
-        window.set_cursor_style(CursorStyle::IBeam, &frame.hitbox);
+        let style = if frame.underlines.is_empty() {
+            CursorStyle::IBeam
+        } else {
+            CursorStyle::PointingHand
+        };
+        window.set_cursor_style(style, &frame.hitbox);
 
         for quad in frame.fills.drain(..).chain(frame.cursor.take()) {
             window.paint_quad(quad);
@@ -297,6 +328,9 @@ impl Element for TerminalElement {
         };
         for (origin, line) in &frame.lines {
             paint_line(*origin, line, window);
+        }
+        for quad in frame.underlines.drain(..) {
+            window.paint_quad(quad);
         }
         if let Some((origin, line)) = &frame.suggestion {
             paint_line(*origin, line, window);

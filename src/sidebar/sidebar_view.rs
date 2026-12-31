@@ -29,7 +29,7 @@ impl Render for DraggedTab {
             .max_w(SIDEBAR_WIDTH)
             .truncate()
             .rounded(px(6.))
-            .bg(theme::hsla(theme::ACTIVE))
+            .bg(theme::hsla(theme::active()))
             .text_size(px(12.5))
             .text_color(theme::hsla(theme::FOREGROUND))
             .child(self.label.clone())
@@ -94,7 +94,7 @@ impl MainView {
             .mx(px(10.))
             .my(px(6.))
             .h(px(1.))
-            .bg(theme::hsla(theme::ACTIVE));
+            .bg(theme::hsla(theme::active()));
 
         div()
             .w(SIDEBAR_WIDTH)
@@ -103,7 +103,7 @@ impl MainView {
             .flex()
             .flex_col()
             .pt(px(40.))
-            .bg(theme::hsla(theme::SIDEBAR))
+            .bg(theme::hsla(theme::sidebar()))
             .text_size(px(12.5))
             .child(header)
             .child(
@@ -156,9 +156,9 @@ impl MainView {
             .rounded(px(6.))
             .text_color(theme::hsla(color));
         let row = if active {
-            row.bg(theme::hsla(theme::ACTIVE))
+            row.bg(theme::hsla(theme::active()))
         } else {
-            row.hover(|style| style.bg(theme::hsla(theme::HOVER)))
+            row.hover(|style| style.bg(theme::hsla(theme::hover())))
         };
         if let Some(editor) = self.editor_for(EditTarget::Tab(id)) {
             return row.child(editor).into_any_element();
@@ -242,7 +242,7 @@ impl MainView {
                     .items_center()
                     .justify_center()
                     .rounded(px(6.))
-                    .hover(|style| style.bg(theme::hsla(theme::HOVER)))
+                    .hover(|style| style.bg(theme::hsla(theme::hover())))
                     .child(dot)
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.change_workspace(window, cx, move |workspace| {
@@ -281,7 +281,7 @@ fn new_terminal_row(cx: &Context<MainView>) -> impl IntoElement {
         .px(px(10.))
         .rounded(px(6.))
         .text_color(theme::hsla(theme::MUTED))
-        .hover(|style| style.bg(theme::hsla(theme::HOVER)))
+        .hover(|style| style.bg(theme::hsla(theme::hover())))
         .child("+ Nueva terminal")
         .on_click(cx.listener(|view, _, window, cx| view.new_terminal(window, cx)))
 }

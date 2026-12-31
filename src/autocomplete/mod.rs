@@ -208,7 +208,8 @@ mod tests {
 
     #[test]
     fn rescans_when_a_manifest_changes_or_appears() {
-        let project = Project::new(&[]);
+        // Con `.git` la búsqueda no sale del proyecto: fuera, otros tests crean carpetas.
+        let project = Project::new(&[(".git/HEAD", "")]);
         let engine = Engine::new("/no/existe".into());
         assert_eq!(suggest(&engine, &project, "make de"), None);
         std::thread::sleep(Duration::from_millis(10));
