@@ -15,6 +15,7 @@ use alacritty_terminal::{
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
 
+use super::commands::{Prompt, prompts};
 use crate::theme;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +69,8 @@ pub struct Row {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub rows: Vec<Row>,
+    /// Prompts que se ven.
+    pub prompts: Vec<Prompt>,
     pub background: Rgb,
     pub cursor: Option<Cursor>,
     /// Celdas vacías desde el cursor hacia la derecha: el sitio que hay para una sugerencia.
@@ -83,6 +86,8 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
     let colors = content.colors;
     let background = theme::resolve(Color::Named(NamedColor::Background), colors);
     let mut rows = vec![Row::default(); term.screen_lines()];
+    let top = -(content.display_offset as i32);
+    let prompts = prompts(term, top, top + term.screen_lines() as i32 - 1);
 
     let shape = match content.cursor.shape {
         CursorShape::Hidden => None,
@@ -118,7 +123,16 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
         let under = cursor
             .as_mut()
             .filter(|cursor| (cursor.line, cursor.col) == (point.line, point.column.0));
-        push_cell(row, point.column.0, cell.cell, selected, under, colors);
+        let typed = prompts.iter().any(|prompt| prompt.typed(cell.point));
+        push_cell(
+            row,
+            point.column.0,
+            cell.cell,
+            typed,
+            selected,
+            under,
+            colors,
+        );
     }
     rows.iter_mut().for_each(trim);
 
@@ -134,6 +148,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
 
     Snapshot {
         rows,
+        prompts,
         background,
         cursor,
         free_cells,
@@ -147,6 +162,7 @@ fn push_cell(
     row: &mut Row,
     col: usize,
     cell: &Cell,
+    typed: bool,
     selected: bool,
     cursor: Option<&mut Cursor>,
     colors: &Colors,
@@ -161,7 +177,12 @@ fn push_cell(
         1
     };
 
-    let mut fg = theme::resolve(cell.fg, colors);
+    // Los colores que ponga el shell, por ejemplo al resaltar la sintaxis, mandan.
+    let mut fg = if typed && cell.fg == Color::Named(NamedColor::Foreground) {
+        theme::INPUT
+    } else {
+        theme::resolve(cell.fg, colors)
+    };
     let mut bg = theme::resolve(cell.bg, colors);
     if flags.contains(Flags::DIM) {
         fg = theme::dim(fg);
@@ -240,11 +261,14 @@ fn trim(row: &mut Row) {
 
 /// Copia líneas de la grilla o del historial, se vean o no, sin cursor ni selección.
 pub fn lines<T>(term: &Term<T>, range: RangeInclusive<i32>) -> Vec<Row> {
+    let prompts = prompts(term, *range.start(), *range.end());
     let copy = |line: i32| {
         let mut row = Row::default();
         for col in 0..term.columns() {
             let cell = &term.grid()[Line(line)][Column(col)];
-            push_cell(&mut row, col, cell, false, None, term.colors());
+            let point = Point::new(Line(line), Column(col));
+            let typed = prompts.iter().any(|prompt| prompt.typed(point));
+            push_cell(&mut row, col, cell, typed, false, None, term.colors());
         }
         trim(&mut row);
         row

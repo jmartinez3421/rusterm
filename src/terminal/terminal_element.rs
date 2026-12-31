@@ -1,9 +1,6 @@
 //! Pintado de la grilla.
 
-use alacritty_terminal::{
-    grid::Dimensions,
-    vte::ansi::{CursorShape, Rgb},
-};
+use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 use gpui::{
     App, BorderStyle, Bounds, CursorStyle, Element, ElementId, ElementInputHandler, Entity, Font,
     FontFallbacks, FontFeatures, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
@@ -13,7 +10,7 @@ use gpui::{
 };
 
 use super::{
-    commands::{Prompt, nth_command, prompts, sticky},
+    commands::{nth_command, sticky},
     snapshot::{Cursor, Row, RunStyle, lines, snapshot},
     terminal_view::{GridLayout, MARGIN, TerminalView},
 };
@@ -172,14 +169,12 @@ impl Element for TerminalElement {
         let link = view.link().cloned();
         let session = view.session().clone();
         let selected = view.selected_command();
-        let (snapshot, command, prompts, sticky) = session.update(cx, |session, _| {
+        let (snapshot, command, sticky) = session.update(cx, |session, _| {
             session.set_size(layout.window_size());
             let term = session.take_frame().lock();
             let command = selected.and_then(|back| nth_command(&term, back));
-            let top = -(term.grid().display_offset() as i32);
-            let prompts = prompts(&term, top, top + term.screen_lines() as i32 - 1);
             let sticky = sticky(&term).map(|it| lines(&term, it.first..=it.last));
-            (snapshot(&term, focused), command, prompts, sticky)
+            (snapshot(&term, focused), command, sticky)
         });
         // Desde aquí `Term` ya está libre.
 
@@ -197,12 +192,6 @@ impl Element for TerminalElement {
         if snapshot.background != theme::background() {
             fills.push(fill(bounds, theme::hsla(snapshot.background)));
         }
-        let band = |line: usize, rows: usize| {
-            Bounds::new(
-                point(bounds.left() - MARGIN, cell_bounds(line, 0, 1).top()),
-                size(bounds.size.width + MARGIN * 2., cell.height * rows as f32),
-            )
-        };
         let divider = |top: Pixels| {
             let line = Bounds::new(
                 point(bounds.left() - MARGIN, top),
@@ -210,20 +199,11 @@ impl Element for TerminalElement {
             );
             fill(line, theme::hsla(theme::divider(snapshot.background)))
         };
-        let band_color = theme::hsla(theme::prompt(snapshot.background));
-        // Franja de lo escrito, hasta los bordes, y línea que la separa de lo anterior.
-        let row = |line: i32| line + snapshot.display_offset as i32;
-        for Prompt { first, last } in &prompts {
-            let shown = row(*first).max(0)..=row(*last).min(layout.lines as i32 - 1);
-            if shown.is_empty() {
-                continue;
-            }
-            let rows = shown.end() - shown.start() + 1;
-            let area = band(*shown.start() as usize, rows as usize);
-            fills.push(fill(area, band_color));
-            // Arriba del todo no separa de nada.
-            if row(*first) > 0 {
-                fills.push(divider(area.top()));
+        // Línea que separa cada orden de lo anterior. Arriba del todo no separa de nada.
+        for prompt in &snapshot.prompts {
+            let row = prompt.first + snapshot.display_offset as i32;
+            if row > 0 {
+                fills.push(divider(cell_bounds(row as usize, 0, 1).top()));
             }
         }
         // Debajo del texto y encima de los fondos.
@@ -293,8 +273,14 @@ impl Element for TerminalElement {
             place(line, row, &mut fills, &mut lines, window);
         }
         let sticky = sticky.map(|rows| {
-            let area = band(0, rows.len());
-            let mut fills = vec![fill(area, band_color)];
+            let area = Bounds::new(
+                point(bounds.left() - MARGIN, bounds.top()),
+                size(
+                    bounds.size.width + MARGIN * 2.,
+                    cell.height * rows.len() as f32,
+                ),
+            );
+            let mut fills = vec![fill(area, theme::hsla(snapshot.background))];
             let mut lines = Vec::new();
             for (line, row) in rows.into_iter().enumerate() {
                 place(line, row, &mut fills, &mut lines, window);
@@ -370,18 +356,7 @@ impl Element for TerminalElement {
                     None,
                 );
                 let area = Bounds::new(cursor.origin, size(line.width(), cell.height));
-                let written = snapshot.cursor.is_some_and(|cursor| {
-                    let within = |it: &Prompt| {
-                        (row(it.first)..=row(it.last)).contains(&(cursor.line as i32))
-                    };
-                    prompts.iter().any(within)
-                });
-                let color = if written {
-                    theme::prompt(snapshot.background)
-                } else {
-                    snapshot.background
-                };
-                let background = fill(area, theme::hsla(color));
+                let background = fill(area, theme::hsla(snapshot.background));
                 (background, cursor.origin, line)
             });
 

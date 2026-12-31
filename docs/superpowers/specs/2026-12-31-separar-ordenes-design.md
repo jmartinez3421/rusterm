@@ -6,9 +6,9 @@
 Leer cada orden como un bloque (qué se escribió, qué respondió, dónde empieza la siguiente) y saltar de una a otra con el ratón, como con los bloques de Warp.
 
 ## Qué se ve
-- **Orden y salida:** las filas del prompt y de lo escrito llevan una franja de fondo algo más clara, de lado a lado, con una fila en blanco encima y otra debajo. La salida no cambia.
+- **Orden y salida:** lo que escribe el usuario va en azul claro. El prompt y la salida no cambian, y los colores que ponga el shell se respetan. Hasta la 0.2.1 era una franja de fondo más clara; al autor no le gustó.
 - **Separación:** una línea fina encima de cada orden, también de la que se está escribiendo, con una fila en blanco antes y otra después.
-- **Orden fija:** al subir por la salida de una orden, lo que se escribió queda fijo arriba, con una línea debajo. La orden siguiente la empuja al llegar. Como mucho 5 filas o un tercio de la pantalla. Un clic lleva a su principio. Estando al final no se muestra: un programa puede estar pintando en la primera fila.
+- **Orden fija:** al subir por la salida de una orden, lo que se escribió queda fijo arriba, con una línea debajo. La orden siguiente la empuja al llegar. Como mucho 4 filas o un tercio de la pantalla. Un clic lleva a su principio. Estando al final no se muestra: un programa puede estar pintando en la primera fila.
 - **Flechas, arriba a la derecha:** orden anterior y siguiente, igual que `Cmd+↑/↓`. Discretas hasta pasar el ratón. Se ocultan mientras se busca: la búsqueda ocupa ese sitio.
 - **Ir al final, abajo a la derecha:** solo cuando no se está abajo del todo.
 - Si se ha subido a mano, los saltos (botones y teclado) parten de lo que se ve, no de la última orden.

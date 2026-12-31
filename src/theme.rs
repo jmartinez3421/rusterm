@@ -16,6 +16,8 @@ pub const MUTED: Rgb = hex(0x7d8390);
 pub const MATCH: Rgb = hex(0x4d4322);
 pub const CURRENT_MATCH: Rgb = hex(0x9a6b00);
 pub const GHOST: Rgb = hex(0x6e7681);
+/// Lo que escribe el usuario en el prompt.
+pub const INPUT: Rgb = hex(0x91caff);
 pub const ERROR: Rgb = hex(0xf07178);
 
 const ANSI: [Rgb; 16] = [
@@ -76,12 +78,7 @@ fn raise(from: Rgb, percent: u16) -> Rgb {
     }
 }
 
-/// Franja de lo que se escribe, sobre el fondo del terminal, que un programa puede cambiar.
-pub fn prompt(background: Rgb) -> Rgb {
-    raise(background, 6)
-}
-
-/// Línea entre una orden y la anterior.
+/// Línea entre una orden y la anterior, sobre el fondo del terminal, que un programa puede cambiar.
 pub fn divider(background: Rgb) -> Rgb {
     raise(background, 22)
 }

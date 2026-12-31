@@ -7,6 +7,7 @@ use alacritty_terminal::{
     grid::Dimensions,
     index::{Column, Line, Point},
     term::{Term, TermMode, cell::Flags},
+    vte::ansi::{Color, NamedColor},
 };
 
 use super::osc::OscMark;
@@ -14,6 +15,11 @@ use super::osc::OscMark;
 /// Bit que Alacritty no usa. En la primera columna señala un prompt; en cualquier otra, que la
 /// fila es la última de lo que se escribió y la salida empieza en la siguiente.
 const MARK: Flags = Flags::from_bits_retain(1 << 15);
+
+/// Señala la última celda del prompt: lo que sigue lo escribe el usuario. No quedan bits libres,
+/// así que va como color de subrayado, que no se pinta. Ningún programa puede enviar uno con
+/// nombre.
+const INPUT: Color = Color::Named(NamedColor::Foreground);
 
 /// Una orden ejecutada, en líneas de la grilla. Sin salida, `output` es mayor que `end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +65,15 @@ impl Marker {
                     Pending::At(cursor)
                 };
             }
-            OscMark::CommandStart | OscMark::Line { .. } => self.mark_prompt(term),
+            OscMark::CommandStart => {
+                self.mark_prompt(term);
+                let cursor = term.grid().cursor.point;
+                if cursor.column > 0 {
+                    term.grid_mut()[cursor.line][cursor.column - 1]
+                        .set_underline_color(Some(INPUT));
+                }
+            }
+            OscMark::Line { .. } => self.mark_prompt(term),
             OscMark::OutputStart => {
                 self.mark_prompt(term);
                 // Sin prompt cerca, la marca no serviría de nada.
@@ -89,11 +103,6 @@ impl Marker {
 
 fn is_marked<T>(term: &Term<T>, line: i32, column: usize) -> bool {
     term.grid()[Line(line)][Column(column)].flags.contains(MARK)
-}
-
-fn is_blank<T>(term: &Term<T>, line: i32) -> bool {
-    let row = &term.grid()[Line(line)];
-    (0..term.columns()).all(|column| row[Column(column)].c == ' ')
 }
 
 /// Fila marcada en `column` más cercana, de `line` hacia arriba.
@@ -149,6 +158,27 @@ pub fn commands<T>(term: &Term<T>) -> Vec<Command> {
 pub struct Prompt {
     pub first: i32,
     pub last: i32,
+    /// Donde empieza lo que escribe el usuario, si el shell lo dice.
+    pub input: Option<Point>,
+}
+
+impl Prompt {
+    fn new<T>(term: &Term<T>, first: i32, last: i32) -> Self {
+        let cells = (first..=last).flat_map(|line| {
+            let row = &term.grid()[Line(line)];
+            (0..term.columns()).map(move |column| (line, Column(column), &row[Column(column)]))
+        });
+        let input = cells
+            .into_iter()
+            .find(|(_, _, cell)| cell.underline_color() == Some(INPUT))
+            .map(|(line, column, _)| Point::new(Line(line), column + 1));
+        Self { first, last, input }
+    }
+
+    /// Si la celda la ha escrito el usuario.
+    pub fn typed(&self, point: Point) -> bool {
+        point.line.0 <= self.last && self.input.is_some_and(|input| point >= input)
+    }
 }
 
 /// Prompts que se ven entre dos líneas, ambas incluidas. Solo mira cerca de ellas: se llama en
@@ -160,10 +190,7 @@ pub fn prompts<T>(term: &Term<T>, top: i32, bottom: i32) -> Vec<Prompt> {
     for line in find_up(term, top, 0).unwrap_or(top)..=term.bottommost_line().0 {
         if is_marked(term, line, 0) {
             // Se abandonó sin ejecutar, por ejemplo con Ctrl+C.
-            prompts.extend(open.map(|first| Prompt {
-                first,
-                last: line - 1,
-            }));
+            prompts.extend(open.map(|first| Prompt::new(term, first, line - 1)));
             open = Some(line);
         }
         if line > bottom
@@ -175,7 +202,7 @@ pub fn prompts<T>(term: &Term<T>, top: i32, bottom: i32) -> Vec<Prompt> {
         if let Some(first) = open
             && (1..term.columns()).any(|column| is_marked(term, line, column))
         {
-            prompts.push(Prompt { first, last: line });
+            prompts.push(Prompt::new(term, first, line));
             open = None;
         }
     }
@@ -190,11 +217,7 @@ pub fn prompts<T>(term: &Term<T>, top: i32, bottom: i32) -> Vec<Prompt> {
         while last < term.bottommost_line().0 && wraps(last) {
             last += 1;
         }
-        // Con una fila en blanco encima, también la de debajo, que ya será suya al ejecutarse.
-        if last < term.bottommost_line().0 && is_blank(term, first) && is_blank(term, last + 1) {
-            last += 1;
-        }
-        prompts.push(Prompt { first, last });
+        prompts.push(Prompt::new(term, first, last));
     }
     prompts.retain(|prompt| prompt.last >= top && prompt.first <= bottom);
     prompts
@@ -211,7 +234,7 @@ pub struct Sticky {
 }
 
 /// Filas que puede tapar como máximo una orden fija.
-const MAX_STICKY_ROWS: i32 = 5;
+const MAX_STICKY_ROWS: i32 = 4;
 
 /// Solo tras subir: al final, un programa puede estar pintando en la primera fila.
 pub fn sticky<T>(term: &Term<T>) -> Option<Sticky> {
@@ -434,21 +457,27 @@ mod tests {
     }
 
     #[test]
-    fn the_blank_row_below_is_included_only_if_there_is_one_above() {
+    fn what_the_user_typed_is_told_apart_from_the_prompt() {
         let mut shell = Shell::new(100);
+        // La orden sigue en la segunda fila.
+        shell.run("echo 123456789 123456789", "x\r\n");
         shell.prompt();
-        assert_eq!(visible(&shell, 0, 5), [(0, 0)]);
+        let typed = |shell: &Shell, line, column| {
+            let prompts = prompts(&shell.term, 0, 5);
+            let point = Point::new(Line(line), Column(column));
+            prompts.iter().any(|prompt| prompt.typed(point))
+        };
+        assert!(!typed(&shell, 0, 1), "el prompt");
+        assert!(typed(&shell, 0, 2) && typed(&shell, 1, 0));
+        assert!(!typed(&shell, 2, 0), "la salida");
+        assert!(typed(&shell, 3, 2), "lo que se está escribiendo");
 
-        let mut shell = Shell::new(100);
-        shell.feed("\x1b]133;A\x07\r\n$ \x1b]133;B\x07ls");
-        assert_eq!(visible(&shell, 0, 5), [(0, 2)]);
-        shell.feed("\r\n\n\x1b]133;C\x07a");
-        assert_eq!(visible(&shell, 0, 5), [(0, 2)], "no cambia al ejecutar");
-
-        // Una lista de opciones debajo no es parte de lo escrito.
-        let mut shell = Shell::new(100);
-        shell.feed("\x1b]133;A\x07\r\n$ \x1b]133;B\x07ls\r\nopciones\x1b[2;5H");
-        assert_eq!(visible(&shell, 0, 5), [(0, 1)]);
+        let columns = |shell: &Shell| {
+            let prompts = prompts(&shell.term, shell.term.topmost_line().0, 5);
+            prompts[0].input.map(|input| input.column.0)
+        };
+        shell.term.resize(TermSize::new(30, 6));
+        assert_eq!(columns(&shell), Some(2), "se mueve con el texto");
     }
 
     #[test]

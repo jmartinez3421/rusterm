@@ -1923,7 +1923,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn blank_rows_surround_the_divider_and_the_command(cx: &mut TestAppContext) {
+    fn a_blank_row_goes_on_each_side_of_the_divider(cx: &mut TestAppContext) {
         let (view, cx) = open_zsh("hueco", cx);
         let rows = |view: &TerminalView, cx: &App| {
             let text = view.text(cx);
@@ -1934,9 +1934,8 @@ mod tests {
         cx.simulate_input("echo hola");
         wait_for_input(&view, cx, "echo hola");
         cx.simulate_keystrokes("enter");
-        wait_for_view(&view, cx, "filas en blanco", |view, cx| {
-            let expected = ["listo> echo hola", "", "hola", "", "", "listo>"];
-            rows(view, cx).ends_with(&expected.map(str::to_owned))
+        wait_for_view(&view, cx, "dos filas en blanco", |view, cx| {
+            rows(view, cx).ends_with(&["hola", "", "", "listo>"].map(str::to_owned))
         });
         wait_for_input(&view, cx, "");
         cx.simulate_input("clear");
@@ -1944,19 +1943,6 @@ mod tests {
         cx.simulate_keystrokes("enter");
         wait_for_view(&view, cx, "solo la del prompt", |view, cx| {
             rows(view, cx) == ["", "listo>"]
-        });
-        wait_for_input(&view, cx, "");
-
-        // En el borde inferior también queda sitio debajo de lo que se escribe.
-        cx.simulate_input("seq 200");
-        wait_for_input(&view, cx, "seq 200");
-        cx.simulate_keystrokes("enter");
-        wait_for(&view, cx, "200");
-        wait_for_input(&view, cx, "");
-        view.read_with(cx, |view, cx| {
-            let term = view.session.read(cx).term().lock();
-            let line = term.grid().cursor.point.line.0;
-            assert_eq!(line, term.bottommost_line().0 - 1);
         });
     }
 
@@ -1967,9 +1953,9 @@ mod tests {
             let term = view.session.read(cx).term().lock();
             let line = term.grid().cursor.point.line.0;
             let prompts = prompts(&term, line, line);
-            // Lleva una fila en blanco encima y otra debajo.
+            // La fila en blanco de debajo de la línea es del prompt.
             let rows = prompts.iter().map(|it| (it.first, it.last));
-            rows.eq([(line - 1, line + 1)])
+            rows.eq([(line - 1, line)])
         };
         wait_for_view(&view, cx, "prompt marcado", marked);
         cx.simulate_input("echo hola");
