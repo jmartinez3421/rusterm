@@ -1,0 +1,553 @@
+//! Vista del terminal: foco, teclado, ratón, portapapeles e IME.
+
+use std::ops::Range;
+
+use alacritty_terminal::{
+    event::WindowSize,
+    grid::{Dimensions, Scroll},
+    index::{Column, Point as GridPoint, Side},
+    selection::{Selection, SelectionType},
+    term::{TermMode, viewport_to_point},
+};
+use gpui::{
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Size, Styled,
+    Subscription, TouchPhase, UTF16Selection, Window, div, px,
+};
+
+use super::{
+    input::{self, Mods, ScrollAction},
+    pty_session::{PtySession, SessionEvent},
+    terminal_element::TerminalElement,
+};
+use crate::{
+    app::{CloseWindow, Copy, Minimize, Paste, SelectAll},
+    theme,
+};
+
+const TITLEBAR_HEIGHT: Pixels = px(36.);
+
+/// Geometría de la grilla en la ventana.
+#[derive(Clone, Copy, Debug)]
+pub struct GridLayout {
+    pub bounds: Bounds<Pixels>,
+    pub cell: Size<Pixels>,
+    pub cols: usize,
+    pub lines: usize,
+}
+
+impl GridLayout {
+    pub fn new(bounds: Bounds<Pixels>, cell: Size<Pixels>) -> Self {
+        // `Term` necesita al menos dos columnas para los caracteres anchos.
+        let fit = |space: Pixels, step: Pixels, min: usize| {
+            ((space / step).floor().max(0.) as usize).clamp(min, u16::MAX as usize)
+        };
+        Self {
+            bounds,
+            cell,
+            cols: fit(bounds.size.width, cell.width, 2),
+            lines: fit(bounds.size.height, cell.height, 1),
+        }
+    }
+
+    pub fn window_size(&self) -> WindowSize {
+        WindowSize {
+            num_lines: self.lines as u16,
+            num_cols: self.cols as u16,
+            cell_width: self.cell.width.as_f32().round() as u16,
+            cell_height: self.cell.height.as_f32().round() as u16,
+        }
+    }
+
+    /// Celda visible bajo una posición, limitada a la grilla, y la mitad en la que cae.
+    fn cell_at(&self, position: Point<Pixels>) -> (GridPoint<usize>, Side) {
+        let x = (position.x - self.bounds.left()) / self.cell.width;
+        let y = (position.y - self.bounds.top()) / self.cell.height;
+        let line = (y.max(0.) as usize).min(self.lines - 1);
+        let col = (x.max(0.) as usize).min(self.cols - 1);
+        let side = if x - col as f32 > 0.5 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        (GridPoint::new(line, Column(col)), side)
+    }
+}
+
+pub struct TerminalView {
+    session: Entity<PtySession>,
+    focus: FocusHandle,
+    pub(super) layout: Option<GridLayout>,
+    /// Celda del cursor en la ventana, donde el IME coloca sus candidatos.
+    pub(super) cursor_bounds: Option<Bounds<Pixels>>,
+    /// Texto a medio componer: teclas muertas e IME.
+    composing: String,
+    selecting: bool,
+    /// Botón que un programa está siguiendo con el modo ratón.
+    reported_button: Option<u8>,
+    reported_cell: Option<GridPoint<usize>>,
+    /// Desplazamiento del trackpad que aún no llega a una línea.
+    scroll_remainder: Pixels,
+    error: Option<String>,
+    _subscriptions: [Subscription; 3],
+}
+
+impl TerminalView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = cx.new(PtySession::new);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let subscriptions = [
+            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&session, window, Self::on_session_event),
+            cx.observe_window_activation(window, |view, window, cx| {
+                if view.mode(cx).contains(TermMode::FOCUS_IN_OUT) {
+                    let report: &[u8] = if window.is_window_active() {
+                        b"\x1b[I"
+                    } else {
+                        b"\x1b[O"
+                    };
+                    view.session.read(cx).write(report);
+                }
+                cx.notify();
+            }),
+        ];
+        Self {
+            session,
+            focus,
+            layout: None,
+            cursor_bounds: None,
+            composing: String::new(),
+            selecting: false,
+            reported_button: None,
+            reported_cell: None,
+            scroll_remainder: px(0.),
+            error: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub(super) fn session(&self) -> &Entity<PtySession> {
+        &self.session
+    }
+
+    pub(super) fn focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub(super) fn composing(&self) -> &str {
+        &self.composing
+    }
+
+    fn on_session_event(
+        &mut self,
+        _: &Entity<PtySession>,
+        event: &SessionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SessionEvent::Exited => window.remove_window(),
+            SessionEvent::Failed(message) => {
+                self.error = Some(format!("No se pudo abrir el shell: {message}"));
+                cx.notify();
+            }
+            SessionEvent::TitleChanged => {
+                window.set_window_title(self.session.read(cx).title().unwrap_or("rust-term"));
+                cx.notify();
+            }
+            SessionEvent::Bell => window.play_system_bell(),
+        }
+    }
+
+    fn mode(&self, cx: &App) -> TermMode {
+        *self.session.read(cx).term().lock().mode()
+    }
+
+    /// Envía lo que ha escrito el usuario: vuelve al final y quita la selección.
+    fn type_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        {
+            let mut term = session.term().lock();
+            term.scroll_display(Scroll::Bottom);
+            term.selection = None;
+        }
+        session.write(bytes);
+        cx.notify();
+    }
+
+    fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
+        self.session.read(cx).term().lock().scroll_display(scroll);
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.composing.is_empty() {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let mods = mods(keystroke.modifiers);
+        let mode = self.mode(cx);
+
+        let only_shift = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        if mods == only_shift && !mode.contains(TermMode::ALT_SCREEN) {
+            let scroll = match keystroke.key.as_str() {
+                "pageup" => Some(Scroll::PageUp),
+                "pagedown" => Some(Scroll::PageDown),
+                _ => None,
+            };
+            if let Some(scroll) = scroll {
+                self.scroll(scroll, cx);
+                return cx.stop_propagation();
+            }
+        }
+
+        let bytes = input::key_bytes(&keystroke.key, mods, mode).or_else(|| {
+            // Al mantener una letra, macOS abriría el menú de acentos en vez de repetirla.
+            let text = keystroke.key_char.as_ref()?;
+            let repeats = event.is_held && !mods.ctrl && !mods.cmd;
+            repeats.then(|| text.clone().into_bytes())
+        });
+        if let Some(bytes) = bytes {
+            self.type_bytes(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.session.read(cx).term().lock().selection_to_string();
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let bytes = input::paste_bytes(&text, self.mode(cx));
+            self.type_bytes(bytes, cx);
+        }
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let mut term = self.session.read(cx).term().lock();
+        let start = GridPoint::new(term.topmost_line(), Column(0));
+        let end = GridPoint::new(term.bottommost_line(), term.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        term.selection = Some(selection);
+        drop(term);
+        cx.notify();
+    }
+
+    pub(super) fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        let Some(layout) = self.layout else { return };
+        let (cell, side) = layout.cell_at(event.position);
+        let mods = mods(event.modifiers);
+
+        if !mods.shift
+            && let Some(button) = button_code(event.button)
+            && let Some(report) =
+                input::mouse_report(button, true, mods, cell.column.0, cell.line, self.mode(cx))
+        {
+            self.reported_button = Some(button);
+            self.reported_cell = Some(cell);
+            self.session.read(cx).write(report);
+            return;
+        }
+        if event.button != MouseButton::Left {
+            return;
+        }
+
+        let kind = match event.click_count {
+            2 => SelectionType::Semantic,
+            count if count >= 3 => SelectionType::Lines,
+            _ if mods.alt => SelectionType::Block,
+            _ => SelectionType::Simple,
+        };
+        let mut term = self.session.read(cx).term().lock();
+        let point = viewport_to_point(term.grid().display_offset(), cell);
+        match &mut term.selection {
+            Some(selection) if mods.shift => selection.update(point, side),
+            selection => *selection = Some(Selection::new(kind, point, side)),
+        }
+        drop(term);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    pub(super) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout else { return };
+        let (cell, side) = layout.cell_at(event.position);
+
+        if self.selecting {
+            let mut term = self.session.read(cx).term().lock();
+            // Arrastrar fuera de la grilla desplaza el historial.
+            if event.position.y < layout.bounds.top() {
+                term.scroll_display(Scroll::Delta(1));
+            } else if event.position.y > layout.bounds.bottom() {
+                term.scroll_display(Scroll::Delta(-1));
+            }
+            let point = viewport_to_point(term.grid().display_offset(), cell);
+            if let Some(selection) = &mut term.selection {
+                selection.update(point, side);
+            }
+            drop(term);
+            return cx.notify();
+        }
+
+        let mods = mods(event.modifiers);
+        let mode = self.mode(cx);
+        let wanted = mode.contains(TermMode::MOUSE_MOTION)
+            || self.reported_button.is_some() && mode.contains(TermMode::MOUSE_DRAG);
+        if !wanted || mods.shift || self.reported_cell == Some(cell) {
+            return;
+        }
+        self.reported_cell = Some(cell);
+        let button = self.reported_button.unwrap_or(3) + 32;
+        if let Some(report) =
+            input::mouse_report(button, true, mods, cell.column.0, cell.line, mode)
+        {
+            self.session.read(cx).write(report);
+        }
+    }
+
+    pub(super) fn on_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let button = button_code(event.button);
+        if button.is_some() && button == self.reported_button {
+            self.reported_button = None;
+            if let Some((layout, button)) = self.layout.zip(button) {
+                let (cell, _) = layout.cell_at(event.position);
+                let report = input::mouse_report(
+                    button,
+                    false,
+                    mods(event.modifiers),
+                    cell.column.0,
+                    cell.line,
+                    self.mode(cx),
+                );
+                if let Some(report) = report {
+                    self.session.read(cx).write(report);
+                }
+            }
+        }
+        if event.button == MouseButton::Left && self.selecting {
+            self.selecting = false;
+            let mut term = self.session.read(cx).term().lock();
+            if term.selection.as_ref().is_some_and(Selection::is_empty) {
+                term.selection = None;
+            }
+            drop(term);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout else { return };
+        if event.touch_phase == TouchPhase::Started {
+            self.scroll_remainder = px(0.);
+        }
+        self.scroll_remainder += event.delta.pixel_delta(layout.cell.height).y;
+        let lines = (self.scroll_remainder / layout.cell.height).trunc();
+        if lines == 0. {
+            return;
+        }
+        self.scroll_remainder -= layout.cell.height * lines;
+
+        let (cell, _) = layout.cell_at(event.position);
+        let action = input::scroll_action(
+            lines as i32,
+            mods(event.modifiers),
+            cell.column.0,
+            cell.line,
+            self.mode(cx),
+        );
+        match action {
+            ScrollAction::Display(lines) => self.scroll(Scroll::Delta(lines), cx),
+            ScrollAction::Write(bytes) => self.session.read(cx).write(bytes),
+        }
+    }
+}
+
+fn mods(modifiers: Modifiers) -> Mods {
+    Mods {
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        ctrl: modifiers.control,
+        cmd: modifiers.platform,
+    }
+}
+
+fn button_code(button: MouseButton) -> Option<u8> {
+    match button {
+        MouseButton::Left => Some(0),
+        MouseButton::Middle => Some(1),
+        MouseButton::Right => Some(2),
+        _ => None,
+    }
+}
+
+/// El sistema solo ve el texto a medio componer: lo ya escrito pertenece al programa.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let units: Vec<u16> = self.composing.encode_utf16().collect();
+        let end = range.end.min(units.len());
+        let start = range.start.min(end);
+        *adjusted = Some(start..end);
+        Some(String::from_utf16_lossy(&units[start..end]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.composing.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        (!self.composing.is_empty()).then(|| 0..self.composing.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composing.clear();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing.clear();
+        self.type_bytes(text.as_bytes().to_vec(), cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composing = text.to_owned();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.cursor_bounds
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.session.read(cx).title().unwrap_or("rust-term");
+        let titlebar = div()
+            .h(TITLEBAR_HEIGHT)
+            .flex_none()
+            .px(px(80.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(theme::hsla(theme::MUTED))
+            .child(div().truncate().child(title.to_owned()));
+        let content = div().flex_1().min_h_0().px(px(10.)).pb(px(6.));
+        let content = match &self.error {
+            Some(error) => content
+                .text_size(px(13.))
+                .text_color(theme::hsla(theme::ERROR))
+                .child(error.clone()),
+            None => content.child(TerminalElement::new(cx.entity())),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::hsla(theme::BACKGROUND))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .child(titlebar)
+            .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, size};
+
+    use super::*;
+
+    fn layout(width: f32, height: f32) -> GridLayout {
+        let bounds = Bounds::new(point(px(10.), px(40.)), size(px(width), px(height)));
+        GridLayout::new(bounds, size(px(8.), px(16.)))
+    }
+
+    #[test]
+    fn grid_size_never_collapses() {
+        let grid = |width, height| {
+            let layout = layout(width, height);
+            (layout.cols, layout.lines)
+        };
+        assert_eq!(grid(640., 384.), (80, 24));
+        assert_eq!(grid(647., 399.), (80, 24));
+        assert_eq!(grid(0., 0.), (2, 1));
+        assert_eq!(grid(-50., -50.), (2, 1));
+    }
+
+    #[test]
+    fn cell_at_clamps_to_grid() {
+        let layout = layout(640., 384.);
+        let at = |x, y| {
+            let (cell, side) = layout.cell_at(point(px(x), px(y)));
+            (cell.line, cell.column.0, side)
+        };
+        assert_eq!(at(10., 40.), (0, 0, Side::Left));
+        assert_eq!(at(31., 57.), (1, 2, Side::Right));
+        assert_eq!(at(-100., -100.), (0, 0, Side::Left));
+        assert_eq!(at(9999., 9999.), (23, 79, Side::Right));
+    }
+}
