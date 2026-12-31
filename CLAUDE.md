@@ -30,6 +30,8 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **Abrir un PTY puede fallar con `os error -6`** (`EREDRIVEOPEN`, se escapa del kernel si se abren varios a la vez). `open_pty` reintenta; no quitarlo.
 - **La integración de zsh usa `ZDOTDIR`.** Lo primero que hace el script es restaurarlo: si no, zsh no leería los archivos del usuario ni su historial.
 - **Lo que llega por el PTY no es de fiar.** La línea en edición lleva una clave por sesión; las sugerencias nunca incluyen caracteres de control ni se ejecutan solas.
+- **gpui no distingue la inercia del trackpad**: llega como `Moved` después de `Ended`. `Swipe` la ignora. Una rueda lateral solo envía `Moved`.
+- **Al abrir el panel de emojis la ventana deja de estar activa**, y gpui lo comunica como pérdida de foco (`on_blur`).
 - **Compilar en macOS** necesita Xcode con el compilador `metal`. Desde Xcode 26 se instala aparte: `xcodebuild -downloadComponent MetalToolchain`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
 
 ## Arquitectura
@@ -54,6 +56,9 @@ src/
     store.rs         ~/.config/rust-term/state.toml
     sidebar_view.rs  pintado, clics y arrastre
     name_editor.rs   campo para renombrar
+    icon.rs          iconos incluidos (assets/icons) y emojis
+    icon_picker.rs   selector de iconos
+    swipe.rs         scroll horizontal -> cambio de Espacio (puro)
   autocomplete/
     mod.rs           Engine: caché por fechas, historial y elección de la sugerencia
     provider.rs      trait ContextProvider y Scan (toda lectura pasa por él y queda fechada)
@@ -72,7 +77,7 @@ Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Ter
 
 ## Reglas
 
-- Todo cambio de Espacios o pines pasa por `MainView::change_workspace`: lanza terminales, mueve el foco y guarda.
+- Todo cambio de Espacios o pines pasa por `MainView::change_workspace`: lanza terminales, mueve el foco y guarda. Para cambiar de Espacio, `MainView::switch_space`: antes cierra lo que se esté editando, que pertenece al que se deja.
 - **Nada bloqueante en el hilo de UI**: ni disco, ni procesos, ni esperas. Los escaneos van en `cx.background_spawn`.
 - **Push, no polling**: sin bytes nuevos no hay `notify`. Varias lecturas entre dos frames producen un solo `notify`.
 - El lock de `Term` se mantiene lo mínimo: nunca durante shaping ni pintado.
