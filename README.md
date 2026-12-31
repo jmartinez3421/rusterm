@@ -2,9 +2,13 @@
 
 Terminal nativo para macOS, rápido y sin adornos. Rust, [GPUI](https://gpui.rs) y Metal.
 
+## Instalar
+
 ```bash
-cargo run --release
+scripts/bundle.sh
 ```
+
+Deja `Rusterm.app` y un `.dmg` en `target/bundle/`; abre el `.dmg` y arrastra la app a Aplicaciones. Para desarrollar basta `cargo run --release`, aunque así macOS no muestra las notificaciones.
 
 Requiere Rust estable, Xcode y `xcodebuild -downloadComponent MetalToolchain`. Sin este último: `--features runtime-shaders`.
 

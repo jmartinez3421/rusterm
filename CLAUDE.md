@@ -81,6 +81,7 @@ src/
   config.rs          ~/.config/rusterm/config.toml, y el vigilante que lo aplica al guardarlo
 assets/shell/zshenv.zsh   integración de zsh: OSC 133 y OSC 6973 (línea en edición)
 assets/completions/       definiciones incluidas, mismo formato que las del usuario
+scripts/bundle.sh         Rusterm.app y .dmg en target/bundle/, con firma local
 assets/app-icon/          icono de la app; tras tocar icon.svg, `scripts/app-icon.sh` rehace el .icns
 ```
 
