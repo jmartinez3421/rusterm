@@ -14,7 +14,7 @@ use super::{
     workspace::{Section, Space, SpaceColor, Tab, TabId},
 };
 use crate::{
-    main_view::{EditTarget, MainView},
+    main_view::{EditTarget, MainView, Status},
     theme,
 };
 
@@ -65,6 +65,20 @@ pub fn space_mark(space: &Space, size: Pixels, opacity: f32) -> AnyElement {
             .bg(color)
             .into_any_element()
     })
+}
+
+/// Anillo mientras trabaja; punto verde o rojo cuando ha terminado sin verse.
+fn status_mark(status: Status, space: &Space) -> Option<gpui::Div> {
+    let mark = div().size(px(8.)).flex_none().rounded_full();
+    match status {
+        Status::Idle => None,
+        Status::Running => Some(
+            mark.border(px(1.5))
+                .border_color(space_color(space.color).opacity(0.8)),
+        ),
+        Status::Done => Some(mark.bg(theme::hsla(theme::palette(2)))),
+        Status::Failed => Some(mark.bg(theme::hsla(theme::ERROR))),
+    }
 }
 
 fn row_id(name: &'static str, id: TabId) -> ElementId {
@@ -202,6 +216,7 @@ impl MainView {
         let row = div()
             .id(row_id("tab", id))
             .group("tab")
+            .relative()
             .h(px(30.))
             .flex_none()
             .flex()
@@ -267,12 +282,21 @@ impl MainView {
                     view.pick_icon(EditTarget::Tab(id), window, cx);
                 }
             }));
+        let status = status_mark(self.status(id), self.workspace().space());
         let dragged = DraggedTab {
             id,
             label: label.clone(),
         };
         row.child(icon)
             .child(div().flex_1().min_w_0().truncate().child(label))
+            // Ocupa el sitio de los botones, que lo sustituyen al pasar el ratón.
+            .children(status.map(|mark| {
+                div()
+                    .absolute()
+                    .right(px(13.))
+                    .group_hover("tab", |style| style.invisible())
+                    .child(mark)
+            }))
             .child(pin)
             .children(close)
             .on_click(
@@ -315,7 +339,12 @@ impl MainView {
                     .justify_center()
                     .rounded(px(6.))
                     .hover(|style| style.bg(theme::hsla(theme::hover())))
+                    .relative()
                     .child(space_mark(space, px(14.), opacity))
+                    .children(
+                        status_mark(self.space_status(space), space)
+                            .map(|mark| mark.size(px(6.)).absolute().top(px(2.)).right(px(2.))),
+                    )
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.switch_space(window, cx, move |workspace| {
                             workspace.select_space(index)

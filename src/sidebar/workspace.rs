@@ -289,6 +289,18 @@ impl Workspace {
         tabs.insert(target, tab);
     }
 
+    /// Terminales que se están viendo.
+    pub fn visible(&self) -> Vec<TabId> {
+        self.space().active().into_iter().collect()
+    }
+
+    /// Espacio en el que está una fila.
+    pub fn space_of(&self, id: TabId) -> Option<usize> {
+        self.spaces
+            .iter()
+            .position(|space| space.locate(id).is_some())
+    }
+
     pub fn section_of(&self, id: TabId) -> Option<Section> {
         Some(self.space().locate(id)?.0)
     }

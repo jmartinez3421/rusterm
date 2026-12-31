@@ -7,7 +7,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
     PromptButton, PromptLevel, Render, ScrollDelta, ScrollEvent, SharedString, Styled,
-    Subscription, Task, Window, canvas, div, px,
+    Subscription, SystemNotification, Task, Window, canvas, div, px,
 };
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
         space_mark,
         store::Store,
         swipe::{Step, Swipe, THRESHOLD},
-        workspace::{Section, TabId, Workspace},
+        workspace::{Section, Space, TabId, Workspace},
     },
     terminal::terminal_view::{TerminalEvent, TerminalView, folder_name},
     text_field::{FieldEvent, TextField},
@@ -36,6 +36,11 @@ const EDGE_WIDTH: Pixels = px(8.);
 /// Tiempo en el borde antes de abrirla: cruzarlo de paso no cuenta.
 const EDGE_DELAY: Duration = Duration::from_millis(120);
 const SLIDE: Duration = Duration::from_millis(140);
+
+/// Una orden más corta que esto no se señala.
+const NOTABLE: Duration = Duration::from_secs(1);
+/// Una orden al menos así de larga avisa con una notificación.
+const NOTIFY: Duration = Duration::from_secs(10);
 
 /// Crea las opciones del shell para un directorio.
 pub type ShellFactory = Rc<dyn Fn(Option<&Path>) -> tty::Options>;
@@ -54,8 +59,23 @@ enum Overlay {
     Closing,
 }
 
+/// Qué contar de una terminal en la barra.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    #[default]
+    Idle,
+    /// Lleva un rato con una orden.
+    Running,
+    /// Ha terminado y aún no se ha visto.
+    Done,
+    Failed,
+}
+
 struct Terminal {
     view: Entity<TerminalView>,
+    status: Status,
+    /// Espera antes de mostrar una orden como en marcha: las rápidas no deben parpadear.
+    running_soon: Option<Task<()>>,
     _events: Subscription,
 }
 
@@ -87,6 +107,19 @@ pub struct MainView {
     overlay_timer: Option<Task<()>>,
     /// Hay un aviso de cierre esperando respuesta.
     confirming: bool,
+    _activation: Subscription,
+}
+
+const NOTIFICATION_TAG: &str = "terminal-";
+
+/// Duración como se diría en voz alta.
+fn describe(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, seconds) => format!("{minutes} min {seconds} s"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
 }
 
 /// Lo que se quiere cerrar.
@@ -118,6 +151,10 @@ impl MainView {
             overlay: Overlay::Hidden,
             overlay_timer: None,
             confirming: false,
+            _activation: cx.observe_window_activation(window, |view, window, cx| {
+                view.mark_seen(window);
+                cx.notify();
+            }),
         };
         cx.set_global(Zoom(view.workspace.zoom));
         // Lo que estaba a la vista al cerrar vuelve a estarlo.
@@ -189,9 +226,138 @@ impl MainView {
         if let Some(view) = self.active_terminal().cloned() {
             view.update(cx, |view, cx| view.refresh(cx));
         }
+        self.mark_seen(window);
         self.update_title(window, cx);
         self.store.save(&self.workspace);
         cx.notify();
+    }
+
+    pub fn status(&self, id: TabId) -> Status {
+        self.terminals
+            .get(&id)
+            .map(|terminal| terminal.status)
+            .unwrap_or_default()
+    }
+
+    /// Lo más importante que ha pasado sin verse en un Espacio.
+    pub fn space_status(&self, space: &Space) -> Status {
+        let news = space
+            .tabs()
+            .map(|tab| self.status(tab.id))
+            .filter(|status| *status >= Status::Done);
+        news.max().unwrap_or_default()
+    }
+
+    /// Las terminales a la vista dejan de tener novedades.
+    fn mark_seen(&mut self, window: &Window) {
+        if !window.is_window_active() {
+            return;
+        }
+        for id in self.workspace.visible() {
+            if let Some(terminal) = self.terminals.get_mut(&id)
+                && terminal.status >= Status::Done
+            {
+                terminal.status = Status::Idle;
+            }
+        }
+    }
+
+    fn command_started(&mut self, id: TabId, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get_mut(&id) else {
+            return;
+        };
+        terminal.running_soon = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(NOTABLE).await;
+            // Falla solo si la ventana ya no existe.
+            let _ = view.update(cx, |view, cx| {
+                if let Some(terminal) = view.terminals.get_mut(&id) {
+                    terminal.status = Status::Running;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn command_ended(
+        &mut self,
+        id: TabId,
+        command: &str,
+        code: Option<i32>,
+        elapsed: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = window.is_window_active();
+        let seen = active && self.workspace.visible().contains(&id);
+        // 130 es Ctrl+C: lo ha parado quien lo mira.
+        let failed = code.is_some_and(|code| code != 0 && code != 130);
+        let Some(terminal) = self.terminals.get_mut(&id) else {
+            return;
+        };
+        terminal.running_soon = None;
+        terminal.status = match failed {
+            _ if seen || elapsed < NOTABLE => Status::Idle,
+            true => Status::Failed,
+            false => Status::Done,
+        };
+        if !active && elapsed >= NOTIFY {
+            self.notify_ended(
+                id,
+                command,
+                failed.then_some(code).flatten(),
+                elapsed,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn notify_ended(
+        &self,
+        id: TabId,
+        command: &str,
+        failure: Option<i32>,
+        elapsed: Duration,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (handle, main) = (window.window_handle(), cx.weak_entity());
+        cx.on_system_notification_response(move |response, cx| {
+            let id = response.tag.strip_prefix(NOTIFICATION_TAG);
+            let Some(id) = id.and_then(|id| id.parse().ok()) else {
+                return;
+            };
+            cx.activate(true);
+            // Falla solo si la ventana ya no existe.
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                main.update(cx, |view, cx| view.reveal(id, window, cx))
+            });
+        });
+        let command = match command.trim() {
+            "" => "La orden",
+            command => command,
+        };
+        let elapsed = describe(elapsed);
+        let body = match failure {
+            Some(code) => format!("Ha fallado tras {elapsed} (código {code})"),
+            None => format!("Ha terminado en {elapsed}"),
+        };
+        cx.show_system_notification(SystemNotification {
+            tag: format!("{NOTIFICATION_TAG}{id}").into(),
+            title: format!("{} · {command}", self.label(id, cx)).into(),
+            body: body.into(),
+            actions: Vec::new(),
+        });
+    }
+
+    /// Lleva a una terminal, esté en el Espacio que esté.
+    fn reveal(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(space) = self.workspace.space_of(id) {
+            self.switch_space(window, cx, |workspace| workspace.select_space(space));
+            self.activate_tab(id, window, cx);
+        }
     }
 
     fn start(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -215,8 +381,15 @@ impl MainView {
                     }
                 }
                 TerminalEvent::Exited => main.close_tab(id, window, cx),
+                TerminalEvent::CommandStarted => main.command_started(id, cx),
+                TerminalEvent::CommandEnded {
+                    command,
+                    code,
+                    elapsed,
+                } => main.command_ended(id, command, *code, *elapsed, window, cx),
                 TerminalEvent::LabelChanged => {
-                    if let Some(cwd) = main.terminals[&id].view.read(cx).cwd(cx) {
+                    let terminal = main.terminals.get(&id);
+                    if let Some(cwd) = terminal.and_then(|it| it.view.read(cx).cwd(cx)) {
                         main.workspace.set_session_cwd(id, cwd);
                         main.store.save(&main.workspace);
                     }
@@ -229,6 +402,8 @@ impl MainView {
             id,
             Terminal {
                 view,
+                status: Status::Idle,
+                running_soon: None,
                 _events: events,
             },
         );
@@ -807,7 +982,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{app::bind_keys, sidebar::workspace::Space};
+    use crate::app::bind_keys;
 
     fn state_path(name: &str) -> PathBuf {
         let directory =
@@ -1370,5 +1545,101 @@ mod tests {
         cx.simulate_keystrokes("cmd-0");
         assert_eq!(size(cx), 13.);
         view.read_with(cx, |view, _| assert_eq!(view.workspace.zoom, 0.));
+    }
+
+    /// Hace de shell con OSC 133: cada línea recibida termina la orden en curso con ese código y
+    /// empieza otra.
+    const COMMANDS: &str = r"stty -echo
+        begin() { printf '\033]133;B\007\033]133;C\007%s' listo; }
+        begin
+        while read -r code; do printf '\033]133;D;%s\007' $code; begin; done";
+
+    fn open_commands<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<MainView>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| bind_keys(&Config::default(), cx).unwrap());
+        let (view, cx) = window(&state_path(name), COMMANDS, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("cmd-t");
+        for id in [0, 1] {
+            wait_for_status(&view, cx, id, Status::Running);
+        }
+        (view, cx)
+    }
+
+    #[track_caller]
+    fn wait_for_status(
+        view: &Entity<MainView>,
+        cx: &mut VisualTestContext,
+        id: TabId,
+        status: Status,
+    ) {
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, _| view.status(id)) == status
+        });
+    }
+
+    fn finish(view: &Entity<MainView>, cx: &mut VisualTestContext, id: TabId, code: &str) {
+        view.read_with(cx, |view, cx| {
+            view.terminals[&id].view.read(cx).run(code, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_terminals_show_how_their_command_ended(cx: &mut TestAppContext) {
+        let (view, cx) = open_commands("estado", cx);
+        finish(&view, cx, 0, "2");
+        // Tras acabar empieza otra orden, que tarda un segundo en señalarse.
+        let start = Instant::now();
+        while view.read_with(cx, |view, _| view.status(0)) != Status::Failed {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.space_status(view.workspace.space()), Status::Failed);
+        });
+        cx.simulate_keystrokes("cmd-1");
+        view.read_with(cx, |view, _| assert_eq!(view.status(0), Status::Idle));
+        assert!(
+            cx.shown_system_notifications().is_empty(),
+            "la app está delante"
+        );
+    }
+
+    #[gpui::test]
+    fn long_commands_notify_when_the_app_is_not_in_front(cx: &mut TestAppContext) {
+        let (view, cx) = open_commands("notificar", cx);
+        cx.update(|_, cx| cx.set_app_identity("test", "test"));
+        cx.simulate_keystrokes("cmd-alt-right");
+        cx.deactivate_window();
+        cx.executor().advance_clock(Duration::from_secs(75));
+        finish(&view, cx, 0, "3");
+        wait_until(cx, |cx| !cx.shown_system_notifications().is_empty());
+        let shown = cx.shown_system_notifications();
+        assert!(
+            shown[0].body.starts_with("Ha fallado tras 1 min"),
+            "{}",
+            shown[0].body
+        );
+        assert!(shown[0].body.ends_with("(código 3)"));
+
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+            tag: shown[0].tag.clone(),
+            action_id: None,
+        });
+        cx.run_until_parked();
+        assert_eq!(space(&view, cx), 0);
+        assert_eq!(active(&view, cx), Some(0));
+    }
+
+    #[test]
+    fn durations_are_easy_to_read() {
+        let describe = |seconds| describe(Duration::from_secs(seconds));
+        assert_eq!(describe(12), "12 s");
+        assert_eq!(describe(123), "2 min 3 s");
+        assert_eq!(describe(3840), "1 h 4 min");
     }
 }

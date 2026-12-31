@@ -32,8 +32,8 @@ pub enum SessionEvent {
     LineChanged,
     /// Se ejecuta la línea. Sin texto si solo se conoce por la grilla.
     CommandStarted(Option<String>),
-    /// La última orden no existe.
-    CommandNotFound,
+    /// Ha terminado, con su código si el shell lo da.
+    CommandEnded(Option<i32>),
     Bell,
 }
 
@@ -252,8 +252,8 @@ impl PtySession {
                 self.line = Line::Running;
             }
             OscMark::CommandEnd(code) => {
-                if self.line == Line::Running && code == Some(127) {
-                    cx.emit(SessionEvent::CommandNotFound);
+                if self.line == Line::Running {
+                    cx.emit(SessionEvent::CommandEnded(code));
                 }
                 self.line = Line::Unknown;
             }

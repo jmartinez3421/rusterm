@@ -75,6 +75,7 @@ pub fn run() {
                 log::error!("no se pudo cargar JetBrains Mono, se usará Menlo: {error:#}");
             }
 
+            cx.set_app_identity("dev.rustterm.app", "rust-term");
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

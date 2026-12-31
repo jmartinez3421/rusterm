@@ -4,7 +4,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -90,6 +90,12 @@ impl GridLayout {
 pub enum TerminalEvent {
     Exited,
     LabelChanged,
+    CommandStarted,
+    CommandEnded {
+        command: String,
+        code: Option<i32>,
+        elapsed: Duration,
+    },
     /// Abrir otra terminal con esta orden.
     Run(String),
 }
@@ -138,6 +144,7 @@ pub struct TerminalView {
     scroll_remainder: Pixels,
     error: Option<String>,
     suggestion: Suggestion,
+    command_started: Option<Instant>,
     /// Lo que se abriría con Cmd+clic, ya comprobado.
     link: Option<Link>,
     /// Posición del puntero mientras se mantiene Cmd.
@@ -196,6 +203,7 @@ impl TerminalView {
             scroll_remainder: px(0.),
             error: None,
             suggestion: Suggestion::default(),
+            command_started: None,
             link: None,
             link_position: None,
             link_task: None,
@@ -279,6 +287,8 @@ impl TerminalView {
             }
             SessionEvent::LineChanged => self.update_input(cx),
             SessionEvent::CommandStarted(command) => {
+                self.command_started = Some(cx.background_executor().now());
+                cx.emit(TerminalEvent::CommandStarted);
                 let command = command.clone().or_else(|| self.suggestion.input.clone());
                 self.suggestion.executed = command.zip(self.cwd(cx));
                 if let Some((engine, (command, cwd))) =
@@ -287,11 +297,21 @@ impl TerminalView {
                     engine.record(cwd, command);
                 }
             }
-            SessionEvent::CommandNotFound => {
-                if let Some((engine, (command, cwd))) =
-                    Self::engine(cx).zip(self.suggestion.executed.take())
+            SessionEvent::CommandEnded(code) => {
+                let executed = self.suggestion.executed.take();
+                // 127: el shell no ha encontrado la orden.
+                if *code == Some(127)
+                    && let Some((engine, (command, cwd))) = Self::engine(cx).zip(executed.as_ref())
                 {
-                    engine.forget(&cwd, &command);
+                    engine.forget(cwd, command);
+                }
+                if let Some(started) = self.command_started.take() {
+                    let elapsed = cx.background_executor().now() - started;
+                    cx.emit(TerminalEvent::CommandEnded {
+                        command: executed.map(|(command, _)| command).unwrap_or_default(),
+                        code: *code,
+                        elapsed,
+                    });
                 }
             }
             SessionEvent::Bell => window.play_system_bell(),
@@ -1097,8 +1117,6 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use gpui::{KeyBinding, ScrollDelta, TestAppContext, VisualTestContext, point, size};
 
     use super::{super::pty_session::install_integration, *};
