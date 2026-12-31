@@ -3,7 +3,7 @@
 Emulador de terminal nativo para macOS en Rust + GPUI. Prioridades, en orden: velocidad, minimalismo, cero configuración.
 Se construye por fases; no se empieza una sin cerrar la anterior.
 
-**Estado:** Fase 1 implementada, pendiente de cerrar. Falta probar a mano en un Mac el teclado físico (teclas muertas, `Option`, repetición), `htop` y el arrastre real para redimensionar. `sidebar/`, `autocomplete/`, `links/` y `config.rs` aún no existen.
+**Estado:** Fase 1 cerrada el 2026-12-31, probada a mano en un Mac. Siguiente: Fase 2. `sidebar/`, `autocomplete/`, `links/` y `config.rs` aún no existen.
 
 ## Versiones base (crates.io, comprobadas el 2026-12-31)
 
