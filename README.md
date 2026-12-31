@@ -10,7 +10,7 @@ Rápido, nativo y sin nada que configurar.
 
 [**⬇︎ Descargar para macOS**](https://github.com/jmartinez3421/rusterm/releases/latest/download/Rusterm.dmg)
 
-Gratis · 5 MB · Apple Silicon
+Gratis y de código abierto · 5 MB · Apple Silicon
 
 [Funciones](#funciones) · [Instalación](#instalación) · [Atajos](#atajos) · [Configuración](#configuración) · [Tecnología](#tecnología)
 
@@ -148,6 +148,8 @@ La arquitectura y las decisiones están en [CLAUDE.md](CLAUDE.md) y en [docs/sup
 
 </details>
 
-## Créditos
+## Licencia y créditos
+
+Rusterm se distribuye con licencia [MIT](LICENSE): puedes usarlo, modificarlo y compartirlo citando su origen.
 
 Letra [JetBrains Mono](https://www.jetbrains.com/lp/mono/) ([OFL](assets/fonts/OFL.txt)). Iconos de [Lucide](https://lucide.dev) ([ISC](assets/icons/LICENSE)) y [Simple Icons](https://simpleicons.org) ([CC0](assets/icons/LICENSE-simple-icons.md)); las marcas son de sus dueños. La app incluye los avisos de licencia de todas las bibliotecas que usa.
