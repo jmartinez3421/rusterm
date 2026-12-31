@@ -12,7 +12,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alacritty_terminal::{
@@ -193,6 +193,23 @@ pub fn spawn(
     }
 }
 
+/// macOS deja escapar a veces este código interno del kernel (`EREDRIVEOPEN`, «vuelve a abrir») si
+/// se abren varios PTY a la vez. Ocurre antes de crear el proceso, así que se puede repetir.
+const REDRIVE_OPEN: i32 = -6;
+const OPEN_ATTEMPTS: usize = 10;
+
+fn open_pty<T>(mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..OPEN_ATTEMPTS {
+        match open() {
+            Err(error) if error.raw_os_error() == Some(REDRIVE_OPEN) => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+    open()
+}
+
 struct PtyLoop {
     pty: Pty,
     /// Copia del descriptor que `PtyHandle` consulta desde otros hilos.
@@ -218,7 +235,7 @@ impl PtyLoop {
         listener: Listener,
         messages: mpsc::Receiver<Msg>,
     ) -> io::Result<Self> {
-        let mut pty = tty::new(options, size, 0)?;
+        let mut pty = open_pty(|| tty::new(options, size, 0))?;
         let poller = Arc::new(Poller::new()?);
         let interest = Interest::readable(PTY_KEY);
         // SAFETY: `run` da de baja el PTY antes de que `self` se destruya.
@@ -407,7 +424,7 @@ impl PtyLoop {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::collections::HashMap;
 
     use alacritty_terminal::{
         index::{Column, Line},
@@ -558,6 +575,26 @@ mod tests {
         });
         session.handle.send(Msg::Shutdown);
         session.wait_for_exit();
+    }
+
+    #[test]
+    fn opening_is_retried_only_for_the_transient_error() {
+        let mut calls = 0;
+        let mut fail = |code: i32, times: usize| {
+            calls = 0;
+            let result = open_pty(|| {
+                calls += 1;
+                if calls <= times {
+                    Err(io::Error::from_raw_os_error(code))
+                } else {
+                    Ok(())
+                }
+            });
+            (result.is_ok(), calls)
+        };
+        assert_eq!(fail(REDRIVE_OPEN, 2), (true, 3));
+        assert_eq!(fail(REDRIVE_OPEN, 99), (false, OPEN_ATTEMPTS));
+        assert_eq!(fail(libc::ENOENT, 2), (false, 1));
     }
 
     #[test]

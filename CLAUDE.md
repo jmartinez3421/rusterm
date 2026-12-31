@@ -3,7 +3,7 @@
 Emulador de terminal nativo para macOS en Rust + GPUI. Prioridades, en orden: velocidad, minimalismo, cero configuración.
 Se construye por fases; no se empieza una sin cerrar la anterior.
 
-**Estado:** Fases 1 y 2 implementadas. `autocomplete/` (Fase 3), `links/` y `config.rs` (Fase 4) aún no existen. La petición original completa está en `docs/superpowers/specs/2026-12-31-especificacion-original.md`.
+**Estado:** las cuatro fases de `docs/superpowers/specs/2026-12-31-especificacion-original.md` están implementadas. Cada fase tiene su diseño en la misma carpeta, con las desviaciones anotadas.
 
 ## Versiones base (crates.io, comprobadas el 2026-12-31)
 
@@ -12,7 +12,7 @@ Se construye por fases; no se empieza una sin cerrar la anterior.
 | `gpui` | 0.3.0 | Crate oficial (`zed-industries/gpui`). Pre-1.0: rompe API entre versiones menores |
 | `gpui_platform` | 0.3.0 | Backend por plataforma. Desde 0.3 es obligatorio para arrancar la app |
 | `alacritty_terminal` | 0.26.0 | `Term`, `Grid`, selección, `tty`. Reexporta `vte` 0.15 |
-| `notify` / `toml` / `regex` / `serde_json` | 9.0 / 1.2 / 1.13 / 1.0 | Se añaden en la fase que los use |
+| `toml` / `serde_json` / `regex` | 1.2 / 1 / 1.13 | `serde_json` con `preserve_order`: los scripts salen en el orden del archivo |
 
 Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la última estable).
 
@@ -27,6 +27,9 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **`Option` no es Meta**: en teclado español escribe `@ # [ ] { } |`. `input::key_bytes` devuelve `None` para todo lo que sea texto y lo entrega el IME.
 - **Una ventana tapada o en otro Space no se repinta.** Una captura en segundo plano puede ser antigua.
 - **Las consultas de los programas (OSC 11, DA1) se contestan en `Listener`**, no en la UI: las respuestas deben salir en el orden pedido.
+- **Abrir un PTY puede fallar con `os error -6`** (`EREDRIVEOPEN`, se escapa del kernel si se abren varios a la vez). `open_pty` reintenta; no quitarlo.
+- **La integración de zsh usa `ZDOTDIR`.** Lo primero que hace el script es restaurarlo: si no, zsh no leería los archivos del usuario ni su historial.
+- **Lo que llega por el PTY no es de fiar.** La línea en edición lleva una clave por sesión; las sugerencias nunca incluyen caracteres de control ni se ejecutan solas.
 - **Compilar en macOS** necesita Xcode con el compilador `metal`. Desde Xcode 26 se instala aparte: `xcodebuild -downloadComponent MetalToolchain`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
 
 ## Arquitectura
@@ -51,9 +54,18 @@ src/
     store.rs         ~/.config/rust-term/state.toml
     sidebar_view.rs  pintado, clics y arrastre
     name_editor.rs   campo para renombrar
-  autocomplete/      Fase 3: trait ContextProvider, un módulo por provider, historial
-  links/             Fase 4: detección, resolución, apertura en editor
-  config.rs          Fase 4: ~/.config/rust-term/config.toml
+  autocomplete/
+    mod.rs           Engine: caché por fechas, historial y elección de la sugerencia
+    provider.rs      trait ContextProvider y Scan (toda lectura pasa por él y queda fechada)
+    cargo, node, dotnet, docker, make, git, generic
+  links/
+    line.rs          une las filas partidas de la grilla
+    detect.rs        URLs y rutas (puro, regex)
+    resolve.rs       de texto a archivo existente
+    editor.rs        plantillas y lanzamiento del editor
+  config.rs          ~/.config/rust-term/config.toml, leído al arrancar
+assets/shell/zshenv.zsh   integración de zsh: OSC 133 y OSC 6973 (línea en edición)
+assets/completions/       definiciones incluidas, mismo formato que las del usuario
 ```
 
 Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Term>>` -> aviso por canal, coalescido -> `cx.notify()` -> el `Element` copia un snapshot con el lock tomado, lo suelta y pinta.
@@ -74,7 +86,7 @@ Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Ter
 
 Los tests de `terminal_view.rs` abren una ventana de prueba de gpui con un programa real detrás: usarlos para teclado, ratón y portapapeles. Los de `main_view.rs` hacen lo mismo con la barra. Dependen de procesos reales: esperar siempre a un texto o estado, nunca suponer que ya ha llegado.
 
-Al cerrar cada fase: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo check`.
+Antes de cada commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo check`.
 
 En Linux (contenedor o CI) la app arranca con `xvfb-run` y Vulkan por software; paquetes: `xvfb mesa-vulkan-drivers libxkbcommon-dev libxkbcommon-x11-dev`. Sirve para lógica, layout y capturas.
 **No sirve** para validar Metal, traffic lights, `Cmd`, IME, CWD nativo ni rendimiento: eso exige un Mac, y no se da por verificado sin haberlo probado ahí.

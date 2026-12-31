@@ -118,6 +118,8 @@ pub struct TerminalView {
     suggestion: Suggestion,
     /// Lo que se abriría con Cmd+clic, ya comprobado.
     link: Option<Link>,
+    /// Posición del puntero mientras se mantiene Cmd.
+    link_position: Option<Point<Pixels>>,
     link_task: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
@@ -137,7 +139,9 @@ impl TerminalView {
         let subscriptions = [
             cx.observe(&session, |view, session, cx| {
                 // El contenido puede haberse movido bajo el puntero.
-                view.clear_link(cx);
+                if let Some(position) = view.link_position {
+                    view.check_link(position, cx);
+                }
                 if session.read(cx).reads_grid() {
                     view.update_input(cx);
                 }
@@ -169,6 +173,7 @@ impl TerminalView {
             error: None,
             suggestion: Suggestion::default(),
             link: None,
+            link_position: None,
             link_task: None,
             _subscriptions: subscriptions,
         }
@@ -362,6 +367,7 @@ impl TerminalView {
     }
 
     fn clear_link(&mut self, cx: &mut Context<Self>) {
+        self.link_position = None;
         self.link_task = None;
         if self.link.take().is_some() {
             cx.notify();
@@ -400,25 +406,29 @@ impl TerminalView {
     }
 
     fn find_link(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.link_position = Some(position);
         let point = self.grid_point(position, cx);
-        if self
-            .link
-            .as_ref()
-            .zip(point)
-            .is_some_and(|(link, point)| link.contains(point))
-        {
-            return;
+        let link = self.link.as_ref().zip(point);
+        if !link.is_some_and(|(link, point)| link.contains(point)) {
+            self.check_link(position, cx);
         }
-        self.clear_link(cx);
-        let Some(probe) = point.and_then(|point| self.probe(point, cx)) else {
-            return;
-        };
+    }
+
+    /// Lo subrayado se mantiene hasta tener la respuesta: así no parpadea con cada salida.
+    fn check_link(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let point = self.grid_point(position, cx);
+        let probe = point.and_then(|point| self.probe(point, cx));
         self.link_task = Some(cx.spawn(async move |view, cx| {
-            let link = probe.await;
+            let link = match probe {
+                Some(probe) => probe.await,
+                None => None,
+            };
             // Falla solo si la terminal ya se ha cerrado.
             let _ = view.update(cx, |view, cx| {
-                view.link = link;
-                cx.notify();
+                if view.link != link {
+                    view.link = link;
+                    cx.notify();
+                }
             });
         }));
     }
@@ -1242,6 +1252,13 @@ mod tests {
             let link = view.link().expect("debería subrayarse");
             assert_eq!((link.start.column.0, link.end.column.0), (4, 17));
         });
+
+        // Una salida nueva no lo borra.
+        cx.simulate_input("z");
+        wait_for(&view, cx, "yaz");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.link().is_some()));
+
         cx.simulate_click(url, cmd());
         cx.run_until_parked();
         assert_eq!(cx.opened_url().as_deref(), Some("https://a.es/x"));
