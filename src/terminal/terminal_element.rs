@@ -268,10 +268,11 @@ impl Element for TerminalElement {
                 view.update(cx, |view, cx| view.on_mouse_down(event, window, cx));
             }
         });
-        let view = self.view.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        let (view, hitbox) = (self.view.clone(), frame.hitbox.clone());
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase.bubble() {
-                view.update(cx, |view, cx| view.on_mouse_move(event, cx));
+                let hovered = hitbox.is_hovered(window);
+                view.update(cx, |view, cx| view.on_mouse_move(event, hovered, cx));
             }
         });
         let view = self.view.clone();

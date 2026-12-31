@@ -1,0 +1,823 @@
+//! Vista raíz: une el modelo de Espacios con las terminales y coloca la barra lateral.
+
+use std::{collections::HashMap, path::Path, rc::Rc, time::Duration};
+
+use alacritty_terminal::tty;
+use gpui::{
+    Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
+    PromptLevel, Render, SharedString, Styled, Subscription, Task, Window, canvas, div, px,
+};
+
+use crate::{
+    app::{
+        ActivateTab, AddSpace, CloseTerminal, Minimize, NewTerminal, NextSpace, PreviousSpace,
+        RecolorSpace, RemoveSpace, RenameSpace, RenameTerminal, TogglePin, ToggleSidebar,
+    },
+    sidebar::{
+        SIDEBAR_WIDTH,
+        name_editor::{NameEditor, NameEvent},
+        store::Store,
+        workspace::{Section, TabId, Workspace},
+    },
+    terminal::terminal_view::{TerminalEvent, TerminalView},
+    theme,
+};
+
+const TITLEBAR_HEIGHT: Pixels = px(36.);
+/// Zona del borde izquierdo que abre la barra oculta.
+const EDGE_WIDTH: Pixels = px(8.);
+/// Tiempo en el borde antes de abrirla: cruzarlo de paso no cuenta.
+const EDGE_DELAY: Duration = Duration::from_millis(120);
+const SLIDE: Duration = Duration::from_millis(140);
+
+/// Crea las opciones del shell para un directorio.
+pub type ShellFactory = Rc<dyn Fn(Option<&Path>) -> tty::Options>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditTarget {
+    Space,
+    Tab(TabId),
+}
+
+/// Barra flotante mientras la fija está oculta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overlay {
+    Hidden,
+    Open,
+    Closing,
+}
+
+struct Terminal {
+    view: Entity<TerminalView>,
+    _events: Subscription,
+}
+
+struct Editing {
+    target: EditTarget,
+    editor: Entity<NameEditor>,
+    _events: Subscription,
+}
+
+pub struct MainView {
+    workspace: Workspace,
+    store: Store,
+    shell: ShellFactory,
+    terminals: HashMap<TabId, Terminal>,
+    /// Recibe el teclado cuando no hay ninguna terminal a la vista.
+    focus: FocusHandle,
+    editing: Option<Editing>,
+    overlay: Overlay,
+    overlay_timer: Option<Task<()>>,
+}
+
+impl MainView {
+    pub fn new(
+        workspace: Workspace,
+        store: Store,
+        shell: ShellFactory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            workspace,
+            store,
+            shell,
+            terminals: HashMap::new(),
+            focus: cx.focus_handle(),
+            editing: None,
+            overlay: Overlay::Hidden,
+            overlay_timer: None,
+        };
+        view.new_terminal(window, cx);
+        view
+    }
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
+        let id = self.workspace.space().active()?;
+        Some(&self.terminals.get(&id)?.view)
+    }
+
+    /// Texto de una fila: el nombre puesto a mano o, si no, lo que diga el terminal.
+    pub fn label(&self, id: TabId, cx: &App) -> SharedString {
+        let Some(tab) = self.workspace.tab(id) else {
+            return SharedString::default();
+        };
+        if !tab.name.is_empty() {
+            return tab.name.clone().into();
+        }
+        self.terminals
+            .get(&id)
+            .and_then(|terminal| terminal.view.read(cx).label(cx))
+            .unwrap_or_else(|| "Terminal".to_owned())
+            .into()
+    }
+
+    /// Aplica un cambio al modelo y pone al día terminales, foco, título y disco.
+    pub fn change_workspace<R>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Workspace) -> R,
+    ) -> R {
+        let result = change(&mut self.workspace);
+        self.sync(window, cx);
+        result
+    }
+
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.workspace.space().active()
+            && !self.terminals.contains_key(&id)
+        {
+            self.start(id, window, cx);
+        }
+        if self.editing.is_none() {
+            let focus = match self.active_terminal() {
+                Some(view) => view.focus_handle(cx),
+                None => self.focus.clone(),
+            };
+            window.focus(&focus, cx);
+        }
+        if let Some(view) = self.active_terminal().cloned() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        self.update_title(window, cx);
+        self.store.save(&self.workspace);
+        cx.notify();
+    }
+
+    fn start(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.workspace.tab(id) else {
+            return;
+        };
+        let options = (self.shell)(tab.cwd.as_deref());
+        let command = tab.command.clone();
+        let view = cx.new(|cx| TerminalView::new(options, window, cx));
+        if let Some(command) = command {
+            view.read(cx).run(&command, cx);
+        }
+        let events = cx.subscribe_in(
+            &view,
+            window,
+            move |main, _, event, window, cx| match event {
+                TerminalEvent::Exited => main.close_tab(id, window, cx),
+                TerminalEvent::LabelChanged => {
+                    main.update_title(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.terminals.insert(
+            id,
+            Terminal {
+                view,
+                _events: events,
+            },
+        );
+    }
+
+    fn update_title(&self, window: &mut Window, cx: &App) {
+        window.set_window_title(&self.title(cx));
+    }
+
+    fn title(&self, cx: &App) -> SharedString {
+        match self.workspace.space().active() {
+            Some(id) => self.label(id, cx),
+            None => self.workspace.space().name.clone().into(),
+        }
+    }
+
+    pub fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self
+            .active_terminal()
+            .and_then(|view| view.read(cx).cwd(cx));
+        self.change_workspace(window, cx, |workspace| workspace.open(cwd));
+    }
+
+    pub fn activate_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_workspace(window, cx, |workspace| workspace.activate(id));
+    }
+
+    pub fn close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminals.remove(&id);
+        self.change_workspace(window, cx, |workspace| workspace.close(id));
+        if !self.workspace.any_live() {
+            window.remove_window();
+        }
+    }
+
+    pub fn toggle_pin(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let first_session = self.workspace.space().sessions.first().map(|tab| tab.id);
+        let (section, before) = match self.workspace.section_of(id) {
+            Some(Section::Pins) => (Section::Sessions, first_session),
+            Some(Section::Sessions) => (Section::Pins, None),
+            None => return,
+        };
+        self.move_tab(id, section, before, window, cx);
+    }
+
+    /// Lleva una fila a una sección, delante de `before` o al final.
+    pub fn move_tab(
+        &mut self,
+        id: TabId,
+        section: Section,
+        before: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.label(id, cx).to_string();
+        let cwd = self
+            .terminals
+            .get(&id)
+            .and_then(|terminal| terminal.view.read(cx).cwd(cx));
+        self.change_workspace(window, cx, |workspace| {
+            match (workspace.section_of(id), section) {
+                (Some(Section::Sessions), Section::Pins) => workspace.pin(id, name, cwd),
+                (Some(Section::Pins), Section::Sessions) => workspace.unpin(id),
+                _ => {}
+            }
+            workspace.reorder(id, before);
+        });
+    }
+
+    pub fn edit(&mut self, target: EditTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match target {
+            EditTarget::Space => self.workspace.space().name.clone(),
+            EditTarget::Tab(id) => self.label(id, cx).to_string(),
+        };
+        let editor = cx.new(|cx| NameEditor::new(text, window, cx));
+        let events = cx.subscribe_in(&editor, window, |view, _, event, window, cx| {
+            let Some(editing) = view.editing.take() else {
+                return;
+            };
+            view.change_workspace(window, cx, |workspace| match (event, editing.target) {
+                (NameEvent::Commit(name), EditTarget::Space) => workspace.rename_space(name),
+                (NameEvent::Commit(name), EditTarget::Tab(id)) => workspace.rename_tab(id, name),
+                (NameEvent::Cancel, _) => {}
+            });
+        });
+        self.editing = Some(Editing {
+            target,
+            editor,
+            _events: events,
+        });
+        // Renombrar desde el menú con la barra oculta: hay que poder ver el campo.
+        if !self.workspace.sidebar_visible {
+            self.set_overlay(Overlay::Open, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn editor_for(&self, target: EditTarget) -> Option<Entity<NameEditor>> {
+        let editing = self.editing.as_ref()?;
+        (editing.target == target).then(|| editing.editor.clone())
+    }
+
+    fn remove_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.change_workspace(window, cx, Workspace::remove_space) {
+            // Se responde solo: el aviso no ofrece ninguna decisión.
+            drop(window.prompt(
+                PromptLevel::Info,
+                "Este Espacio no se puede eliminar",
+                Some("Cierra sus terminales y suelta sus pines antes. El último Espacio siempre se conserva."),
+                &["Entendido"],
+                cx,
+            ));
+        }
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_overlay(Overlay::Hidden, cx);
+        self.change_workspace(window, cx, |workspace| {
+            workspace.sidebar_visible = !workspace.sidebar_visible;
+        });
+    }
+
+    fn set_overlay(&mut self, overlay: Overlay, cx: &mut Context<Self>) {
+        self.overlay = overlay;
+        self.overlay_timer = (overlay == Overlay::Closing).then(|| {
+            cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(SLIDE).await;
+                // Falla solo si la ventana ya no existe.
+                let _ = view.update(cx, |view, cx| view.set_overlay(Overlay::Hidden, cx));
+            })
+        });
+        cx.notify();
+    }
+
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.workspace.sidebar_visible {
+            return;
+        }
+        let x = event.position.x;
+        match self.overlay {
+            // Con un botón pulsado se está seleccionando texto, no buscando la barra.
+            Overlay::Hidden if x <= EDGE_WIDTH && event.pressed_button.is_none() => {
+                if self.overlay_timer.is_none() {
+                    self.overlay_timer = Some(cx.spawn(async move |view, cx| {
+                        cx.background_executor().timer(EDGE_DELAY).await;
+                        let _ = view.update(cx, |view, cx| view.set_overlay(Overlay::Open, cx));
+                    }));
+                }
+            }
+            Overlay::Hidden => self.overlay_timer = None,
+            Overlay::Open if x > SIDEBAR_WIDTH => self.close_overlay(cx),
+            Overlay::Open | Overlay::Closing => {}
+        }
+    }
+
+    fn pointer_left(&mut self, cx: &mut Context<Self>) {
+        match self.overlay {
+            Overlay::Hidden => self.overlay_timer = None,
+            Overlay::Open => self.close_overlay(cx),
+            Overlay::Closing => {}
+        }
+    }
+
+    fn close_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_none() && !cx.has_active_drag() {
+            self.set_overlay(Overlay::Closing, cx);
+        }
+    }
+
+    fn render_overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let opening = match self.overlay {
+            Overlay::Hidden => return None,
+            Overlay::Open => true,
+            Overlay::Closing => false,
+        };
+        let panel = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .h_full()
+            .occlude()
+            .shadow_lg()
+            .child(self.render_sidebar(cx));
+        let id = if opening { "sidebar-in" } else { "sidebar-out" };
+        let animation = Animation::new(SLIDE).with_easing(gpui::ease_out_quint());
+        Some(
+            panel
+                .with_animation(id, animation, move |panel, progress| {
+                    let hidden = if opening { 1. - progress } else { progress };
+                    panel.left(-SIDEBAR_WIDTH * hidden)
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+impl Render for MainView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        // Escucha de ventana: el puntero puede saltar fuera de la barra sin pasar por su borde.
+        let pointer = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let moved = view.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() {
+                        moved.update(cx, |view, cx| view.pointer_moved(event, cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase.capture() {
+                        view.update(cx, |view, cx| view.pointer_left(cx));
+                    }
+                });
+            },
+        );
+        let titlebar = div()
+            .h(TITLEBAR_HEIGHT)
+            .flex_none()
+            .px(px(80.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .text_color(theme::hsla(theme::MUTED))
+            .child(div().truncate().child(self.title(cx)));
+        let content = match self.active_terminal() {
+            Some(terminal) => div().flex_1().min_h_0().child(terminal.clone()),
+            None => div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(theme::hsla(theme::MUTED))
+                .child("⌘T abre una terminal"),
+        };
+        let sidebar = self
+            .workspace
+            .sidebar_visible
+            .then(|| self.render_sidebar(cx));
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .bg(theme::hsla(theme::BACKGROUND))
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|view, _: &NewTerminal, window, cx| {
+                view.new_terminal(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CloseTerminal, window, cx| {
+                if let Some(id) = view.workspace.space().active() {
+                    view.close_tab(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &TogglePin, window, cx| {
+                if let Some(id) = view.workspace.space().active() {
+                    view.toggle_pin(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &RenameTerminal, window, cx| {
+                if let Some(id) = view.workspace.space().active() {
+                    view.edit(EditTarget::Tab(id), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, action: &ActivateTab, window, cx| {
+                let id = view
+                    .workspace
+                    .space()
+                    .tabs()
+                    .nth(action.0)
+                    .map(|tab| tab.id);
+                if let Some(id) = id {
+                    view.activate_tab(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &ToggleSidebar, window, cx| {
+                view.toggle_sidebar(window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &NextSpace, window, cx| {
+                view.change_workspace(window, cx, |workspace| workspace.cycle_space(true));
+            }))
+            .on_action(cx.listener(|view, _: &PreviousSpace, window, cx| {
+                view.change_workspace(window, cx, |workspace| workspace.cycle_space(false));
+            }))
+            .on_action(cx.listener(|view, _: &AddSpace, window, cx| {
+                view.change_workspace(window, cx, Workspace::add_space);
+                view.edit(EditTarget::Space, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &RenameSpace, window, cx| {
+                view.edit(EditTarget::Space, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &RecolorSpace, window, cx| {
+                view.change_workspace(window, cx, Workspace::recolor_space);
+            }))
+            .on_action(cx.listener(|view, _: &RemoveSpace, window, cx| {
+                view.remove_space(window, cx);
+            }))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .child(pointer.absolute().size_0())
+            .children(sidebar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(titlebar)
+                    .child(content),
+            )
+            .children(self.render_overlay(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, time::Instant};
+
+    use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point};
+
+    use super::*;
+    use crate::{app::bind_keys, sidebar::workspace::Space};
+
+    fn state_path(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("rust-term-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        directory.join("state.toml")
+    }
+
+    /// Abre la ventana con `cat` en lugar de un shell y el estado en una carpeta temporal.
+    fn open<'a>(
+        name: &str,
+        state: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<MainView>, &'a mut VisualTestContext, PathBuf) {
+        cx.executor().allow_parking();
+        cx.update(bind_keys);
+        let path = state_path(name);
+        if !state.is_empty() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, state).unwrap();
+        }
+        let shell: ShellFactory = Rc::new(|cwd| tty::Options {
+            shell: Some(tty::Shell::new(
+                "/bin/sh".into(),
+                vec!["-c".into(), "echo listo; cat".into()],
+            )),
+            working_directory: cwd.map(Path::to_owned),
+            ..Default::default()
+        });
+        let state = path.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let (workspace, store) = Store::open(state, cx);
+            MainView::new(workspace, store, shell, window, cx)
+        });
+        cx.run_until_parked();
+        (view, cx, path)
+    }
+
+    /// Espera a algo que depende de un proceso real, haciendo avanzar los temporizadores.
+    #[track_caller]
+    fn wait_until(
+        cx: &mut VisualTestContext,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let start = Instant::now();
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "sin respuesta");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn rows(view: &Entity<MainView>, cx: &mut VisualTestContext) -> (Vec<TabId>, Vec<TabId>) {
+        view.read_with(cx, |view, _| {
+            let ids =
+                |tabs: &[crate::sidebar::workspace::Tab]| tabs.iter().map(|tab| tab.id).collect();
+            let space: &Space = view.workspace.space();
+            (ids(&space.pins), ids(&space.sessions))
+        })
+    }
+
+    fn active(view: &Entity<MainView>, cx: &mut VisualTestContext) -> Option<TabId> {
+        view.read_with(cx, |view, _| view.workspace.space().active())
+    }
+
+    fn overlay(view: &Entity<MainView>, cx: &mut VisualTestContext) -> Overlay {
+        view.read_with(cx, |view, _| view.overlay)
+    }
+
+    fn move_pointer(cx: &mut VisualTestContext, x: f32) {
+        cx.simulate_mouse_move(point(px(x), px(300.)), None, Modifiers::default());
+    }
+
+    const PINNED: &str = r#"
+        [[space]]
+        name = "Uno"
+        [[space.pin]]
+        name = "api"
+        cwd = "/usr/lib"
+        [[space.pin]]
+        name = "eco"
+        command = "orden inicial"
+        [[space]]
+        name = "Dos"
+    "#;
+
+    #[gpui::test]
+    fn terminals_open_switch_and_close_with_the_keyboard(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("teclas", PINNED, cx);
+        assert_eq!(rows(&view, cx), (vec![0, 1], vec![2]));
+        cx.simulate_keystrokes("cmd-t");
+        assert_eq!(active(&view, cx), Some(3));
+        cx.simulate_keystrokes("cmd-3");
+        assert_eq!(active(&view, cx), Some(2));
+        cx.simulate_keystrokes("cmd-9");
+        assert_eq!(active(&view, cx), Some(2));
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(rows(&view, cx), (vec![0, 1], vec![3]));
+        assert_eq!(active(&view, cx), Some(3));
+        view.read_with(cx, |view, _| assert_eq!(view.terminals.len(), 1));
+        cx.simulate_keystrokes("cmd-w");
+        cx.run_until_parked();
+        assert!(
+            cx.cx.windows().is_empty(),
+            "sin terminales se cierra la ventana"
+        );
+    }
+
+    #[gpui::test]
+    fn typing_goes_only_to_the_visible_terminal(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("foco", "", cx);
+        cx.simulate_keystrokes("cmd-t");
+        let text = |id, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.terminals[&id].view.read(cx).text(cx))
+        };
+        wait_until(cx, |cx| {
+            text(0, cx).contains("listo") && text(1, cx).contains("listo")
+        });
+        cx.simulate_input("segunda");
+        cx.simulate_keystrokes("cmd-1");
+        cx.simulate_input("primera");
+        wait_until(cx, |cx| {
+            text(0, cx).contains("primera") && text(1, cx).contains("segunda")
+        });
+        assert!(!text(0, cx).contains("segunda"));
+    }
+
+    #[gpui::test]
+    fn pins_start_on_demand_in_their_directory_and_survive_closing(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("pines", PINNED, cx);
+        view.read_with(cx, |view, _| assert!(!view.terminals.contains_key(&0)));
+        cx.simulate_keystrokes("cmd-1");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).cwd(cx) == Some("/usr/lib".into())
+            })
+        });
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(rows(&view, cx).0, [0, 1]);
+        assert_eq!(active(&view, cx), Some(2));
+
+        cx.simulate_keystrokes("cmd-2");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&1]
+                    .view
+                    .read(cx)
+                    .text(cx)
+                    .contains("orden inicial")
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn pinning_saves_name_and_directory_to_disk(cx: &mut TestAppContext) {
+        let (view, cx, path) = open("fijar", PINNED, cx);
+        cx.simulate_keystrokes("cmd-1");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).cwd(cx).is_some()
+            })
+        });
+        // La nueva hereda el directorio de la activa y toma de él su nombre.
+        cx.simulate_keystrokes("cmd-t");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| view.label(3, cx) == "lib")
+        });
+        assert_eq!(cx.window_title().as_deref(), Some("lib"));
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(rows(&view, cx), (vec![0, 1, 3], vec![2]));
+        wait_until(cx, |_| {
+            fs::read_to_string(&path).is_ok_and(|text| {
+                text.contains("name = \"lib\"") && text.matches("cwd = \"/usr/lib\"").count() == 2
+            })
+        });
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(rows(&view, cx), (vec![0, 1], vec![3, 2]));
+    }
+
+    #[gpui::test]
+    fn an_exiting_shell_closes_only_its_tab(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("salir", "", cx);
+        cx.simulate_keystrokes("cmd-t");
+        cx.simulate_keystrokes("ctrl-d");
+        wait_until(cx, |cx| rows(&view, cx).1 == [0]);
+        cx.simulate_keystrokes("ctrl-d");
+        wait_until(cx, |cx| cx.cx.windows().is_empty());
+    }
+
+    #[gpui::test]
+    fn spaces_keep_their_own_terminals(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("espacios", PINNED, cx);
+        cx.simulate_keystrokes("cmd-alt-right");
+        assert_eq!(active(&view, cx), None);
+        // Sin terminales aquí, los atajos siguen funcionando y no se cierra lo de otro Espacio.
+        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("cmd-t");
+        assert_eq!(rows(&view, cx), (vec![], vec![3]));
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(active(&view, cx), None);
+        cx.simulate_keystrokes("cmd-alt-left");
+        assert_eq!(active(&view, cx), Some(2));
+    }
+
+    #[gpui::test]
+    fn renaming_edits_in_place(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("renombrar", "", cx);
+        let label = |view: &Entity<MainView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.label(0, cx).to_string())
+        };
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).text(cx).contains("listo")
+            })
+        });
+        cx.dispatch_action(RenameTerminal);
+        cx.simulate_input("wex");
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_input("b ñ");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(label(&view, cx), "web ñ");
+
+        cx.dispatch_action(RenameTerminal);
+        cx.simulate_input("otro");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(label(&view, cx), "web ñ");
+
+        // Al terminar, el teclado vuelve al terminal.
+        cx.simulate_input("vuelta");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).text(cx).contains("vuelta")
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_and_dragging_rows(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("arrastrar", PINNED, cx);
+        cx.simulate_keystrokes("cmd-t");
+        // Centros de los dos pines y las dos sesiones, con las medidas de `sidebar_view`:
+        // cabecera hasta 72, filas de 30 con 2 de separación y 13 de divisor.
+        let rows_at = [87., 119., 162., 194.].map(|y| point(px(60.), px(y)));
+        cx.simulate_click(rows_at[2], Modifiers::default());
+        assert_eq!(active(&view, cx), Some(2));
+
+        let drag = |cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>| {
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(
+                from + point(px(4.), px(4.)),
+                MouseButton::Left,
+                Modifiers::default(),
+            );
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        };
+        drag(cx, rows_at[3], rows_at[2]);
+        assert_eq!(rows(&view, cx), (vec![0, 1], vec![3, 2]));
+        drag(cx, rows_at[2], rows_at[1]);
+        assert_eq!(rows(&view, cx), (vec![0, 3, 1], vec![2]));
+    }
+
+    #[gpui::test]
+    fn hidden_sidebar_opens_at_the_edge(cx: &mut TestAppContext) {
+        let (view, cx, path) = open("borde", "", cx);
+        move_pointer(cx, 2.);
+        cx.executor().advance_clock(EDGE_DELAY * 2);
+        assert_eq!(
+            overlay(&view, cx),
+            Overlay::Hidden,
+            "la barra fija no flota"
+        );
+
+        cx.simulate_keystrokes("cmd-s");
+        wait_until(cx, |_| {
+            fs::read_to_string(&path).is_ok_and(|text| text.contains("sidebar_visible = false"))
+        });
+
+        // Cruzar el borde de paso no la abre.
+        move_pointer(cx, 2.);
+        cx.executor().advance_clock(EDGE_DELAY / 2);
+        move_pointer(cx, 300.);
+        cx.executor().advance_clock(EDGE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(overlay(&view, cx), Overlay::Hidden);
+
+        // Seleccionar texto hacia el borde tampoco.
+        cx.simulate_mouse_move(
+            point(px(2.), px(300.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.executor().advance_clock(EDGE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(overlay(&view, cx), Overlay::Hidden);
+
+        move_pointer(cx, 2.);
+        cx.executor().advance_clock(EDGE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(overlay(&view, cx), Overlay::Open);
+        move_pointer(cx, 100.);
+        assert_eq!(overlay(&view, cx), Overlay::Open);
+        // Un salto brusco fuera también la recoge.
+        move_pointer(cx, 900.);
+        assert_eq!(overlay(&view, cx), Overlay::Closing);
+        cx.executor().advance_clock(SLIDE * 2);
+        cx.run_until_parked();
+        assert_eq!(overlay(&view, cx), Overlay::Hidden);
+
+        // Cmd+S con la flotante abierta la deja fija.
+        move_pointer(cx, 2.);
+        cx.executor().advance_clock(EDGE_DELAY * 2);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-s");
+        assert_eq!(overlay(&view, cx), Overlay::Hidden);
+        view.read_with(cx, |view, _| assert!(view.workspace.sidebar_visible));
+    }
+}

@@ -1,4 +1,6 @@
 mod app;
+mod main_view;
+mod sidebar;
 mod terminal;
 mod theme;
 

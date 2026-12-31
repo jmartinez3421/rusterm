@@ -3,7 +3,7 @@
 Emulador de terminal nativo para macOS en Rust + GPUI. Prioridades, en orden: velocidad, minimalismo, cero configuración.
 Se construye por fases; no se empieza una sin cerrar la anterior.
 
-**Estado:** Fase 1 cerrada el 2026-12-31, probada a mano en un Mac. Siguiente: Fase 2. `sidebar/`, `autocomplete/`, `links/` y `config.rs` aún no existen.
+**Estado:** Fases 1 y 2 implementadas. `autocomplete/` (Fase 3), `links/` y `config.rs` (Fase 4) aún no existen. La petición original completa está en `docs/superpowers/specs/2026-12-31-especificacion-original.md`.
 
 ## Versiones base (crates.io, comprobadas el 2026-12-31)
 
@@ -34,7 +34,8 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 ```
 src/
   main.rs            arranque
-  app.rs             ventana, acciones globales, atajos
+  app.rs             ventana, acciones globales, atajos, menús
+  main_view.rs       raíz: modelo + terminales vivas, barra flotante
   theme.rs           paleta ANSI y colores de UI
   terminal/
     pty_session.rs   Entity de sesión: Term + PTY + ciclo de vida
@@ -44,7 +45,12 @@ src/
     terminal_view.rs foco, eventos, IME
     terminal_element.rs  Element de la grilla
     input.rs         teclas y ratón -> bytes xterm (puro)
-  sidebar/           Fase 2: workspace.rs, sidebar_view.rs, persistencia
+    process.rs       directorio del programa en primer plano
+  sidebar/
+    workspace.rs     modelo de Espacios, pines y sesiones (puro)
+    store.rs         ~/.config/rust-term/state.toml
+    sidebar_view.rs  pintado, clics y arrastre
+    name_editor.rs   campo para renombrar
   autocomplete/      Fase 3: trait ContextProvider, un módulo por provider, historial
   links/             Fase 4: detección, resolución, apertura en editor
   config.rs          Fase 4: ~/.config/rust-term/config.toml
@@ -54,6 +60,7 @@ Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Ter
 
 ## Reglas
 
+- Todo cambio de Espacios o pines pasa por `MainView::change_workspace`: lanza terminales, mueve el foco y guarda.
 - **Nada bloqueante en el hilo de UI**: ni disco, ni procesos, ni esperas. Los escaneos van en `cx.background_spawn`.
 - **Push, no polling**: sin bytes nuevos no hay `notify`. Varias lecturas entre dos frames producen un solo `notify`.
 - El lock de `Term` se mantiene lo mínimo: nunca durante shaping ni pintado.
@@ -65,7 +72,7 @@ Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Ter
 
 ## Verificación
 
-Los tests de `terminal_view.rs` abren una ventana de prueba de gpui con un programa real detrás: usarlos para teclado, ratón y portapapeles.
+Los tests de `terminal_view.rs` abren una ventana de prueba de gpui con un programa real detrás: usarlos para teclado, ratón y portapapeles. Los de `main_view.rs` hacen lo mismo con la barra. Dependen de procesos reales: esperar siempre a un texto o estado, nunca suponer que ya ha llegado.
 
 Al cerrar cada fase: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo check`.
 

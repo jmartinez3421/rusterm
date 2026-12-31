@@ -1,6 +1,13 @@
 //! Sesión de terminal: `Term`, su PTY y el ciclo de vida del shell.
 
-use std::{borrow::Cow, collections::HashMap, env, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use alacritty_terminal::{
     event::{Event, WindowSize},
@@ -17,8 +24,12 @@ pub enum SessionEvent {
     Exited,
     Failed(String),
     TitleChanged,
+    CwdChanged,
     Bell,
 }
+
+/// Tras una salida nueva se espera un poco: así una ráfaga cuesta una sola consulta.
+const CWD_DELAY: Duration = Duration::from_millis(250);
 
 struct GridSize(WindowSize);
 
@@ -44,6 +55,8 @@ pub struct PtySession {
     /// Lo que necesita el hilo. Se consume al lanzar el shell, cuando ya se conoce el tamaño.
     pending: Option<(tty::Options, Listener, std::sync::mpsc::Receiver<Msg>)>,
     title: Option<String>,
+    cwd: Option<PathBuf>,
+    cwd_refresh: Option<Task<()>>,
     _events: Task<()>,
 }
 
@@ -82,6 +95,8 @@ impl PtySession {
             size,
             pending: Some((options, listener, messages)),
             title: None,
+            cwd: None,
+            cwd_refresh: None,
             _events: task,
         }
     }
@@ -121,9 +136,40 @@ impl PtySession {
         self.title.as_deref()
     }
 
+    /// Último directorio conocido del programa en primer plano.
+    pub fn cwd(&self) -> Option<&Path> {
+        self.cwd.as_deref()
+    }
+
+    pub fn refresh_cwd(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.handle.cwd();
+        // Con `sudo` o al arrancar no se puede consultar: vale el anterior.
+        if cwd.is_some() && cwd != self.cwd {
+            self.cwd = cwd;
+            cx.emit(SessionEvent::CwdChanged);
+        }
+    }
+
+    fn schedule_cwd_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.cwd_refresh.is_some() {
+            return;
+        }
+        self.cwd_refresh = Some(cx.spawn(async move |session, cx| {
+            cx.background_executor().timer(CWD_DELAY).await;
+            // Falla solo si la sesión ya se ha cerrado.
+            let _ = session.update(cx, |session, cx| {
+                session.cwd_refresh = None;
+                session.refresh_cwd(cx);
+            });
+        }));
+    }
+
     fn handle_event(&mut self, event: PtyEvent, cx: &mut Context<Self>) {
         match event {
-            PtyEvent::Wakeup => cx.notify(),
+            PtyEvent::Wakeup => {
+                self.schedule_cwd_refresh(cx);
+                cx.notify();
+            }
             PtyEvent::Exited => cx.emit(SessionEvent::Exited),
             PtyEvent::Failed(message) => cx.emit(SessionEvent::Failed(message)),
             // El directorio y el autocompletado (Fase 3) partirán de estas marcas.
@@ -156,7 +202,9 @@ impl Drop for PtySession {
 }
 
 /// El shell de inicio de sesión del usuario.
-pub fn shell_options() -> tty::Options {
+///
+/// Sin directorio, o si ya no existe, empieza en la carpeta personal.
+pub fn shell_options(cwd: Option<&Path>) -> tty::Options {
     let mut variables = HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -173,14 +221,24 @@ pub fn shell_options() -> tty::Options {
     {
         variables.insert("LC_CTYPE".to_owned(), "UTF-8".to_owned());
     }
-    // Finder arranca las apps en `/`: ahí es mejor la carpeta personal.
-    let working_directory = env::current_dir()
-        .ok()
-        .filter(|path| path.parent().is_some())
-        .or_else(|| env::var_os("HOME").map(PathBuf::from));
+    let working_directory = cwd
+        .filter(|path| path.is_dir())
+        .map(Path::to_owned)
+        .or_else(home);
     tty::Options {
         working_directory,
         env: variables,
         ..Default::default()
     }
+}
+
+fn home() -> Option<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Directorio desde el que se lanzó la app. Finder las arranca en `/`, que no dice nada.
+pub fn launch_directory() -> Option<PathBuf> {
+    env::current_dir()
+        .ok()
+        .filter(|path| path.parent().is_some())
 }

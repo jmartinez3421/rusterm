@@ -3,9 +3,11 @@
 use std::{
     borrow::Cow,
     collections::VecDeque,
+    fs::File,
     io::{self, ErrorKind, Read, Write},
+    path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -23,7 +25,10 @@ use alacritty_terminal::{
 };
 use polling::{Event as Interest, Events, PollMode, Poller};
 
-use super::osc::{OscMark, OscScanner};
+use super::{
+    osc::{OscMark, OscScanner},
+    process,
+};
 use crate::theme;
 
 // Claves con las que `tty::Pty` se registra en el `Poller`.
@@ -59,6 +64,8 @@ pub enum PtyEvent {
 pub struct PtyHandle {
     tx: mpsc::Sender<Msg>,
     poller: Arc<OnceLock<Arc<Poller>>>,
+    /// Lo mantiene abierto el hilo: al terminar, deja de estar disponible.
+    pty: Arc<OnceLock<Weak<File>>>,
 }
 
 impl PtyHandle {
@@ -70,6 +77,11 @@ impl PtyHandle {
         {
             log::error!("no se pudo despertar al hilo del PTY: {error}");
         }
+    }
+
+    /// Directorio del programa en primer plano, si se puede consultar.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        process::foreground_cwd(&*self.pty.get()?.upgrade()?)
     }
 }
 
@@ -137,6 +149,7 @@ pub fn channels(size: WindowSize) -> Channels {
     let handle = PtyHandle {
         tx,
         poller: Arc::default(),
+        pty: Arc::default(),
     };
     let sink = EventSink {
         tx: event_tx,
@@ -179,6 +192,8 @@ pub fn spawn(
 
 struct PtyLoop {
     pty: Pty,
+    /// Copia del descriptor que `PtyHandle` consulta desde otros hilos.
+    _shared: Arc<File>,
     poller: Arc<Poller>,
     interest: Interest,
     messages: mpsc::Receiver<Msg>,
@@ -205,10 +220,13 @@ impl PtyLoop {
         let interest = Interest::readable(PTY_KEY);
         // SAFETY: `run` da de baja el PTY antes de que `self` se destruya.
         unsafe { pty.register(&poller, interest, PollMode::Level)? };
+        let shared = Arc::new(pty.file().try_clone()?);
+        let _ = listener.handle.pty.set(Arc::downgrade(&shared));
         // A partir de aquí `send` despierta al hilo; lo encolado antes se lee al empezar.
         let _ = listener.handle.poller.set(poller.clone());
         Ok(Self {
             pty,
+            _shared: shared,
             poller,
             interest,
             messages,
@@ -561,6 +579,19 @@ mod tests {
             _ => None,
         });
         assert_eq!(cursor, Some(Point::new(Line(0), Column(2))));
+    }
+
+    #[test]
+    fn working_directory_follows_the_foreground_program() {
+        let session = Session::shell("cd /usr/lib; echo listo; read -r _");
+        session.wait_until("directorio", |session| {
+            session.text().contains("listo") && session.handle.cwd() == Some("/usr/lib".into())
+        });
+        session.input(b"\r");
+        session.wait_for_exit();
+        session.wait_until("descriptor cerrado", |session| {
+            session.handle.cwd().is_none()
+        });
     }
 
     #[test]

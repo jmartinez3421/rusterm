@@ -1,6 +1,6 @@
 //! Vista del terminal: foco, teclado, ratón, portapapeles e IME.
 
-use std::ops::Range;
+use std::{ops::Range, path::PathBuf};
 
 use alacritty_terminal::{
     event::WindowSize,
@@ -11,10 +11,10 @@ use alacritty_terminal::{
     tty,
 };
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Size, Styled,
-    Subscription, TouchPhase, UTF16Selection, Window, div, px,
+    App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollEvent, Size, Styled, Subscription, TouchPhase, UTF16Selection, Window, div, px,
 };
 
 use super::{
@@ -23,11 +23,9 @@ use super::{
     terminal_element::TerminalElement,
 };
 use crate::{
-    app::{CloseWindow, Copy, Minimize, Paste, SelectAll},
+    app::{Copy, Paste, SelectAll},
     theme,
 };
-
-const TITLEBAR_HEIGHT: Pixels = px(36.);
 
 /// Geometría de la grilla en la ventana.
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +74,11 @@ impl GridLayout {
     }
 }
 
+pub enum TerminalEvent {
+    Exited,
+    LabelChanged,
+}
+
 pub struct TerminalView {
     session: Entity<PtySession>,
     focus: FocusHandle,
@@ -94,11 +97,18 @@ pub struct TerminalView {
     _subscriptions: [Subscription; 3],
 }
 
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl TerminalView {
     pub fn new(options: tty::Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.new(|cx| PtySession::new(options, cx));
         let focus = cx.focus_handle();
-        window.focus(&focus, cx);
         let subscriptions = [
             cx.observe(&session, |_, _, cx| cx.notify()),
             cx.subscribe_in(&session, window, Self::on_session_event),
@@ -141,6 +151,49 @@ impl TerminalView {
         &self.composing
     }
 
+    pub fn cwd(&self, cx: &App) -> Option<PathBuf> {
+        Some(self.session.read(cx).cwd()?.to_owned())
+    }
+
+    /// Título puesto por el programa o, si no hay, el nombre de la carpeta.
+    pub fn label(&self, cx: &App) -> Option<String> {
+        let session = self.session.read(cx);
+        if let Some(title) = session.title().filter(|title| !title.trim().is_empty()) {
+            return Some(title.to_owned());
+        }
+        let cwd = session.cwd()?;
+        if std::env::var_os("HOME").is_some_and(|home| cwd.as_os_str() == home) {
+            return Some("~".to_owned());
+        }
+        let name = cwd.file_name().unwrap_or(cwd.as_os_str());
+        Some(name.to_string_lossy().into_owned())
+    }
+
+    /// Escribe una orden como si la tecleara el usuario.
+    pub fn run(&self, command: &str, cx: &App) {
+        self.session
+            .read(cx)
+            .write(format!("{command}\r").into_bytes());
+    }
+
+    /// Texto de la pantalla, para los tests.
+    #[cfg(test)]
+    pub fn text(&self, cx: &App) -> String {
+        let term = self.session.read(cx).term().lock();
+        let offset = term.grid().display_offset();
+        let last = GridPoint::new(term.screen_lines() - 1, term.last_column());
+        term.bounds_to_string(
+            viewport_to_point(offset, GridPoint::new(0, Column(0))),
+            viewport_to_point(offset, last),
+        )
+    }
+
+    /// Una terminal oculta no se entera de los cambios de directorio hasta volver a verse.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.session
+            .update(cx, |session, cx| session.refresh_cwd(cx));
+    }
+
     fn on_session_event(
         &mut self,
         _: &Entity<PtySession>,
@@ -149,14 +202,13 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SessionEvent::Exited => window.remove_window(),
+            SessionEvent::Exited => cx.emit(TerminalEvent::Exited),
             SessionEvent::Failed(message) => {
                 self.error = Some(format!("No se pudo abrir el shell: {message}"));
                 cx.notify();
             }
-            SessionEvent::TitleChanged => {
-                window.set_window_title(self.session.read(cx).title().unwrap_or("rust-term"));
-                cx.notify();
+            SessionEvent::TitleChanged | SessionEvent::CwdChanged => {
+                cx.emit(TerminalEvent::LabelChanged);
             }
             SessionEvent::Bell => window.play_system_bell(),
         }
@@ -286,7 +338,12 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub(super) fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(layout) = self.layout else { return };
         let (cell, side) = layout.cell_at(event.position);
 
@@ -306,6 +363,10 @@ impl TerminalView {
             return cx.notify();
         }
 
+        // Puede haber otra cosa encima, como la barra flotante.
+        if !hovered && self.reported_button.is_none() {
+            return;
+        }
         let mods = mods(event.modifiers);
         let mode = self.mode(cx);
         let wanted = mode.contains(TermMode::MOUSE_MOTION)
@@ -480,18 +541,7 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.session.read(cx).title().unwrap_or("rust-term");
-        let titlebar = div()
-            .h(TITLEBAR_HEIGHT)
-            .flex_none()
-            .px(px(80.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(12.))
-            .text_color(theme::hsla(theme::MUTED))
-            .child(div().truncate().child(title.to_owned()));
-        let content = div().flex_1().min_h_0().px(px(10.)).pb(px(6.));
+        let content = div().size_full().px(px(10.)).pb(px(6.));
         let content = match &self.error {
             Some(error) => content
                 .text_size(px(13.))
@@ -501,17 +551,11 @@ impl Render for TerminalView {
         };
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::hsla(theme::BACKGROUND))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .on_action(|_: &Minimize, window, _| window.minimize_window())
-            .child(titlebar)
             .child(content)
     }
 }
@@ -574,22 +618,18 @@ mod tests {
             )),
             ..Default::default()
         };
-        let (view, cx) = cx.add_window_view(|window, cx| TerminalView::new(options, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let view = TerminalView::new(options, window, cx);
+            window.focus(&view.focus, cx);
+            view
+        });
         cx.run_until_parked();
         (view, cx)
     }
 
     fn screen(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
         cx.run_until_parked();
-        view.read_with(cx, |view, cx| {
-            let term = view.session.read(cx).term().lock();
-            let offset = term.grid().display_offset();
-            let last = GridPoint::new(term.screen_lines() - 1, term.last_column());
-            term.bounds_to_string(
-                viewport_to_point(offset, GridPoint::new(0, Column(0))),
-                viewport_to_point(offset, last),
-            )
-        })
+        view.read_with(cx, |view, cx| view.text(cx))
     }
 
     #[track_caller]
@@ -692,7 +732,13 @@ mod tests {
         // "hola" en base64.
         let (view, cx) = open("printf '\\033]52;c;aG9sYQ==\\007listo\\n'; cat", cx);
         wait_for(&view, cx, "listo");
-        assert_eq!(clipboard(cx).as_deref(), Some("hola"));
+        // El texto ya está en la grilla, pero el aviso a la interfaz puede venir de camino.
+        let start = Instant::now();
+        while clipboard(cx).as_deref() != Some("hola") {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
         cx.simulate_keystrokes("cmd-v");
         wait_for(&view, cx, "hola");
     }
@@ -739,16 +785,5 @@ mod tests {
         cx.run_until_parked();
         let layout = view.read_with(cx, |view, _| view.layout).unwrap();
         assert_eq!((layout.cols, layout.lines), (2, 1));
-    }
-
-    #[gpui::test]
-    fn leaving_the_shell_closes_the_window(cx: &mut TestAppContext) {
-        let (_, cx) = open("exit 0", cx);
-        let start = Instant::now();
-        while !cx.cx.windows().is_empty() {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(5));
-            cx.cx.run_until_parked();
-        }
     }
 }

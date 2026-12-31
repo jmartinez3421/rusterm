@@ -1,5 +1,6 @@
 mod input;
 mod osc;
+mod process;
 mod pty_loop;
 pub mod pty_session;
 mod snapshot;

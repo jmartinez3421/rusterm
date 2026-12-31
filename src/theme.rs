@@ -10,6 +10,9 @@ pub const BACKGROUND: Rgb = hex(0x14161b);
 pub const FOREGROUND: Rgb = hex(0xd7dae0);
 pub const CURSOR: Rgb = hex(0xd7dae0);
 pub const SELECTION: Rgb = hex(0x33415c);
+pub const SIDEBAR: Rgb = hex(0x1a1d23);
+pub const HOVER: Rgb = hex(0x22262e);
+pub const ACTIVE: Rgb = hex(0x2b303a);
 pub const MUTED: Rgb = hex(0x7d8390);
 pub const ERROR: Rgb = hex(0xf07178);
 
