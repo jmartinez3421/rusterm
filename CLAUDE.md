@@ -33,6 +33,8 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **Lo que llega por el PTY no es de fiar.** La línea en edición lleva una clave por sesión; las sugerencias nunca incluyen caracteres de control ni se ejecutan solas.
 - **gpui no distingue la inercia del trackpad**: llega como `Moved` después de `Ended`. `Swipe` la ignora. Una rueda lateral solo envía `Moved`.
 - **Al abrir el panel de emojis la ventana deja de estar activa**, y gpui lo comunica como pérdida de foco (`on_blur`).
+- **Las notificaciones de macOS solo salen de un `.app`**: con `cargo run`, gpui las descarta sin error.
+- **Las teclas que un campo de texto no usa suben hasta el terminal** que lo contiene. `TerminalView::on_key_down` comprueba que el foco es suyo.
 - **Compilar en macOS** necesita Xcode con el compilador `metal`. Desde Xcode 26 se instala aparte: `xcodebuild -downloadComponent MetalToolchain`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
 
 ## Arquitectura
@@ -41,12 +43,15 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 src/
   main.rs            arranque
   app.rs             ventana, acciones globales, atajos, menús
-  main_view.rs       raíz: modelo + terminales vivas, barra flotante
+  main_view.rs       raíz: modelo + terminales vivas, barra flotante, estado y cierre
+  panes.rs           contenido: paneles, separadores y dónde soltar una terminal
+  text_field.rs      campo de una línea, para renombrar y buscar
   theme.rs           paleta ANSI y colores de UI
   terminal/
     pty_session.rs   Entity de sesión: Term + PTY + ciclo de vida
     pty_loop.rs      hilo de E/S del PTY
     osc.rs           escáner de OSC 7 / 133 (puro)
+    search.rs        búsqueda en la grilla y el historial, por trozos
     snapshot.rs      Grid -> filas y runs pintables (puro)
     terminal_view.rs foco, eventos, IME
     terminal_element.rs  Element de la grilla
@@ -56,9 +61,9 @@ src/
     workspace.rs     modelo de Espacios, pines y sesiones (puro)
     store.rs         ~/.config/rust-term/state.toml
     sidebar_view.rs  pintado, clics y arrastre
-    name_editor.rs   campo para renombrar
     icon.rs          iconos incluidos (assets/icons) y emojis
     icon_picker.rs   selector de iconos
+    split.rs         paneles: un eje y una lista con pesos (puro)
     swipe.rs         scroll horizontal -> cambio de Espacio (puro)
   autocomplete/
     mod.rs           Engine: caché por fechas, historial y elección de la sugerencia
@@ -79,6 +84,9 @@ Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Ter
 ## Reglas
 
 - Todo cambio de Espacios o pines pasa por `MainView::change_workspace`: lanza terminales, mueve el foco y guarda. Para cambiar de Espacio, `MainView::switch_space`: antes cierra lo que se esté editando, que pertenece al que se deja.
+- Cerrar algo pasa por `MainView::request_close`, que pregunta si interrumpiría un programa. `close_tab` cierra sin preguntar.
+- Todo el estado se guarda en `state.toml`. Al salir hay que llamar a `Store::flush`: después no queda segundo plano que escriba.
+- Una terminal pertenece a una sección (pines o sesiones) y, aparte, puede estar en una división. `Space::rows` da las filas de la barra ya agrupadas.
 - **Nada bloqueante en el hilo de UI**: ni disco, ni procesos, ni esperas. Los escaneos van en `cx.background_spawn`.
 - **Push, no polling**: sin bytes nuevos no hay `notify`. Varias lecturas entre dos frames producen un solo `notify`.
 - El lock de `Term` se mantiene lo mínimo: nunca durante shaping ni pintado.

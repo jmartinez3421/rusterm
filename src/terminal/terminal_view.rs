@@ -689,10 +689,8 @@ impl TerminalView {
                 .child(icon::control(name, px(13.), theme::hsla(theme::MUTED)))
         };
         let bar = div()
-            .absolute()
-            .top(px(4.))
-            .right(px(12.))
             .w(px(280.))
+            .min_w_0()
             .h(px(32.))
             .occlude()
             .flex()
@@ -727,7 +725,17 @@ impl TerminalView {
                 button("close-search", "x")
                     .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
             );
-        Some(bar)
+        // Se encoge con el panel en lugar de salirse por la izquierda.
+        Some(
+            div()
+                .absolute()
+                .top(px(4.))
+                .left(px(8.))
+                .right(px(12.))
+                .flex()
+                .justify_end()
+                .child(bar),
+        )
     }
 
     fn mode(&self, cx: &App) -> TermMode {

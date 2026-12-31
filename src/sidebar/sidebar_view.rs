@@ -398,7 +398,9 @@ impl MainView {
                     .relative()
                     .child(space_mark(space, px(14.), opacity))
                     .children(
+                        // Lo del Espacio actual ya se ve en sus filas.
                         status_mark(self.space_status(space), space)
+                            .filter(|_| index != current)
                             .map(|mark| mark.size(px(6.)).absolute().top(px(2.)).right(px(2.))),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
