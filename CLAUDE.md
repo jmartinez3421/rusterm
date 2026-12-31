@@ -1,0 +1,67 @@
+# rust-term
+
+Emulador de terminal nativo para macOS en Rust + GPUI. Prioridades, en orden: velocidad, minimalismo, cero configuración.
+Se construye por fases; no se empieza una sin cerrar la anterior.
+
+**Estado:** Fase 1 en diseño. Aún no hay código de aplicación. La arquitectura de abajo es el objetivo, no lo que existe.
+
+## Versiones base (crates.io, comprobadas el 2026-12-31)
+
+| Crate | Versión | Notas |
+|---|---|---|
+| `gpui` | 0.3.0 | Crate oficial (`zed-industries/gpui`). Pre-1.0: rompe API entre versiones menores |
+| `gpui_platform` | 0.3.0 | Backend por plataforma. Desde 0.3 es obligatorio para arrancar la app |
+| `alacritty_terminal` | 0.26.0 | `Term`, `Grid`, selección, `tty`. Reexporta `vte` 0.15 |
+| `notify` / `toml` / `regex` / `serde_json` | 9.0 / 1.2 / 1.13 / 1.0 | Se añaden en la fase que los use |
+
+Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la última estable).
+
+## Trampas verificadas (leer antes de tocar gpui o el PTY)
+
+- **Muchos ejemplos de gpui en internet son de 0.2.** En 0.3 se arranca con `gpui_platform::application().run(..)`, y `cx.open_window(..)` devuelve un `Task<Result<WindowHandle>>`: usar `.detach_and_log_err(cx)` con `gpui::TaskExt` importado. Ante la duda, leer el código en `~/.cargo/registry/src/*/gpui-0.3.0/` y sus `examples/`.
+- **No usar `use gpui::*`** en módulos con tests: importa `gpui::test`, oculta `#[test]` y da "recursion limit reached".
+- **`alacritty_terminal` descarta OSC 7 y OSC 133** (`vte::ansi` los registra como "unhandled"). Por eso el bucle de PTY es propio y no `alacritty_terminal::event_loop::EventLoop`: hay que cortar el flujo justo en la marca para leer la posición del cursor en ese instante.
+- **`libproc::pidcwd` no está implementado en macOS** (siempre devuelve `Err`). Usar `libc::proc_pidinfo` con `PROC_PIDVNODEPATHINFO`. No añadir `libproc`.
+- **`shape_line(.., force_width)`** asigna una celda por glifo: los caracteres anchos (CJK, emoji) van en su propio run de dos celdas. Además tolera hasta 1px de desviación.
+- **Compilar en macOS** necesita Xcode con el compilador `metal`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
+
+## Arquitectura
+
+```
+src/
+  main.rs            arranque
+  app.rs             ventana, acciones globales, atajos
+  theme.rs           paleta ANSI y colores de UI
+  terminal/
+    pty_session.rs   Entity de sesión: Term + PTY + ciclo de vida
+    pty_loop.rs      hilo de E/S del PTY
+    osc.rs           escáner de OSC 7 / 133 (puro)
+    snapshot.rs      Grid -> filas y runs pintables (puro)
+    terminal_view.rs foco, eventos, IME
+    terminal_element.rs  Element de la grilla
+    input.rs         teclas y ratón -> bytes xterm (puro)
+  sidebar/           Fase 2: workspace.rs, sidebar_view.rs, persistencia
+  autocomplete/      Fase 3: trait ContextProvider, un módulo por provider, historial
+  links/             Fase 4: detección, resolución, apertura en editor
+  config.rs          Fase 4: ~/.config/rust-term/config.toml
+```
+
+Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Term>>` -> aviso por canal, coalescido -> `cx.notify()` -> el `Element` copia un snapshot con el lock tomado, lo suelta y pinta.
+
+## Reglas
+
+- **Nada bloqueante en el hilo de UI**: ni disco, ni procesos, ni esperas. Los escaneos van en `cx.background_spawn`.
+- **Push, no polling**: sin bytes nuevos no hay `notify`. Varias lecturas entre dos frames producen un solo `notify`.
+- El lock de `Term` se mantiene lo mínimo: nunca durante shaping ni pintado.
+- La lógica va en funciones puras, sin tipos de ventana, para probarla sin GPU.
+- Lo específico de macOS va tras `#[cfg(target_os = "macos")]` y con alternativa en Linux, para que el proyecto compile y se pruebe en ambos.
+- Autocompletado: solo ghost text inline. Nunca popups ni menús.
+- Sin `unwrap()` sobre E/S o datos externos. `unsafe` solo para FFI, con comentario `SAFETY`.
+- No añadir una dependencia antes de la fase que la necesita.
+
+## Verificación
+
+Al cerrar cada fase: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo check`.
+
+En Linux (contenedor o CI) la app arranca con `xvfb-run` y Vulkan por software; paquetes: `xvfb mesa-vulkan-drivers libxkbcommon-dev libxkbcommon-x11-dev`. Sirve para lógica, layout y capturas.
+**No sirve** para validar Metal, traffic lights, `Cmd`, IME, CWD nativo ni rendimiento: eso exige un Mac, y no se da por verificado sin haberlo probado ahí.
