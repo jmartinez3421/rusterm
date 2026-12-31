@@ -1,6 +1,6 @@
 //! Paleta ANSI y colores de la interfaz.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use alacritty_terminal::{
     term::color::Colors,
@@ -45,16 +45,19 @@ pub const fn hex(value: u32) -> Rgb {
     }
 }
 
-/// Fondo elegido en `config.toml`. Se fija una vez, antes de abrir la ventana.
-static CUSTOM_BACKGROUND: OnceLock<Rgb> = OnceLock::new();
+/// Fondo elegido en `config.toml`, como 0xRRGGBB.
+static BACKGROUND: AtomicU32 = AtomicU32::new(number(DEFAULT_BACKGROUND));
+
+const fn number(color: Rgb) -> u32 {
+    (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32
+}
 
 pub fn set_background(color: Rgb) {
-    // Solo falla si ya estaba fijado.
-    let _ = CUSTOM_BACKGROUND.set(color);
+    BACKGROUND.store(number(color), Ordering::Relaxed);
 }
 
 pub fn background() -> Rgb {
-    *CUSTOM_BACKGROUND.get().unwrap_or(&DEFAULT_BACKGROUND)
+    hex(BACKGROUND.load(Ordering::Relaxed))
 }
 
 /// Fondo aclarado hacia el color del texto, para que la interfaz siga al fondo elegido.
@@ -137,7 +140,7 @@ pub fn dim(color: Rgb) -> Rgb {
 }
 
 pub fn hsla(color: Rgb) -> Hsla {
-    gpui::rgb((color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32).into()
+    gpui::rgb(number(color)).into()
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use super::{
+    commands::nth_command,
     snapshot::{Cursor, RunStyle, snapshot},
     terminal_view::{GridLayout, TerminalView},
 };
@@ -159,9 +160,12 @@ impl Element for TerminalElement {
         let suggestion = view.suggestion().map(str::to_owned);
         let link = view.link().cloned();
         let session = view.session().clone();
-        let snapshot = session.update(cx, |session, _| {
+        let selected = view.selected_command();
+        let (snapshot, command) = session.update(cx, |session, _| {
             session.set_size(layout.window_size());
-            snapshot(&session.take_frame().lock(), focused)
+            let term = session.take_frame().lock();
+            let command = selected.and_then(|back| nth_command(&term, back));
+            (snapshot(&term, focused), command)
         });
         // Desde aquí `Term` ya está libre.
 
@@ -201,6 +205,20 @@ impl Element for TerminalElement {
                 };
                 let area = cell_bounds((line - top) as usize, first, last + 1 - first);
                 highlights.push(fill(area, theme::hsla(color)));
+            }
+        }
+        // Barra junto a la orden elegida, en el margen.
+        if let Some(command) = command {
+            let offset = snapshot.display_offset as i32;
+            let first = (command.prompt + offset).max(0);
+            let last = (command.end.max(command.output - 1) + offset).min(layout.lines as i32 - 1);
+            if first <= last {
+                let area = cell_bounds(first as usize, 0, 1);
+                let bar = Bounds::new(
+                    point(bounds.left() - px(7.), area.top()),
+                    size(px(3.), cell.height * (last - first + 1) as f32),
+                );
+                fills.push(fill(bar, theme::hsla(theme::palette(4))).corner_radii(px(1.5)));
             }
         }
         let mut lines = Vec::new();

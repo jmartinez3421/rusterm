@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, AppContext, Context, ElementId, InteractiveElement,
+    Animation, AnimationExt, AnyElement, App, AppContext, Context, ElementId, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
@@ -246,7 +246,7 @@ impl MainView {
             let named = row.tabs.len() == 2 || active == Some(id);
             let text = named.then(|| div().flex_1().min_w_0().truncate().child(label.clone()));
             let chip = chip
-                .children(self.tab_icon(id, px(14.)))
+                .children(self.tab_icon(id, px(14.), cx))
                 .children(text)
                 .children(status_mark(self.status(id), self.workspace().space()));
             let chip = if named { chip } else { chip.justify_center() };
@@ -268,16 +268,18 @@ impl MainView {
             .into_any_element()
     }
 
-    /// Icono de una terminal, teñido con el color del Espacio si es propio.
-    pub fn tab_icon(&self, id: TabId, size: Pixels) -> Option<AnyElement> {
+    /// Icono de una terminal, teñido con el color del Espacio si es propio. Si no, el de su proyecto.
+    pub fn tab_icon(&self, id: TabId, size: Pixels, cx: &App) -> Option<AnyElement> {
         let tab = self.workspace().tab(id)?;
-        let tint = if tab.live && tab.icon.is_some() {
-            space_color(self.workspace().space().color)
-        } else {
-            theme::hsla(theme::MUTED)
+        let project = self.project_icon(id, cx);
+        let muted = theme::hsla(theme::MUTED);
+        let (icon, tint) = match (tab.icon.as_deref(), project) {
+            (Some(own), _) => (own, space_color(self.workspace().space().color)),
+            (None, Some(project)) => (project, theme::hsla(theme::FOREGROUND).opacity(0.8)),
+            (None, None) => ("terminal", muted),
         };
-        icon::render(tab.icon.as_deref(), size, tint)
-            .or_else(|| icon::render(Some("terminal"), size, tint))
+        let tint = if tab.live { tint } else { muted };
+        icon::render(Some(icon), size, tint).or_else(|| icon::render(Some("terminal"), size, muted))
     }
 
     fn render_tab(&self, tab: &Tab, pinned: bool, cx: &Context<Self>) -> AnyElement {
@@ -344,7 +346,7 @@ impl MainView {
             .flex()
             .items_center()
             .justify_center()
-            .children(self.tab_icon(id, px(14.)))
+            .children(self.tab_icon(id, px(14.), cx))
             // En una fila sin activar, el clic la activa como en el resto de la fila.
             .on_click(cx.listener(move |view, _, window, cx| {
                 if active {

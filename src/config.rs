@@ -1,10 +1,16 @@
 //! `config.toml`. Todo tiene un valor por defecto.
 
-use std::{collections::BTreeMap, fs, io, ops::RangeInclusive, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+};
 
 use alacritty_terminal::vte::ansi::Rgb;
 use anyhow::{Context as _, ensure};
 use gpui::{App, Global};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 
 use crate::theme;
@@ -15,6 +21,8 @@ pub struct Config {
     pub editor: Option<String>,
     /// Preguntar antes de cerrar algo que está en marcha.
     pub confirm_close: bool,
+    /// Icono según el proyecto para las terminales que no tengan uno propio.
+    pub auto_icons: bool,
     pub font: Font,
     pub background: Background,
     pub shell: Shell,
@@ -27,6 +35,7 @@ impl Default for Config {
         Self {
             editor: None,
             confirm_close: true,
+            auto_icons: true,
             font: Font::default(),
             background: Background::default(),
             shell: Shell::default(),
@@ -147,6 +156,33 @@ impl Config {
     }
 }
 
+/// Avisa cuando cambia el archivo. Deja de hacerlo al soltar el vigilante.
+///
+/// Se vigila la carpeta, porque muchos editores guardan creando otro archivo y renombrándolo. Si
+/// es un enlace, como en una carpeta de dotfiles, también la del archivo real.
+pub fn watch(path: &Path) -> notify::Result<(RecommendedWatcher, async_channel::Receiver<()>)> {
+    let (tx, rx) = async_channel::bounded(1);
+    let real = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let names = [path.file_name(), real.file_name()].map(|name| name.map(ToOwned::to_owned));
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        let ours = |path: &PathBuf| names.contains(&path.file_name().map(ToOwned::to_owned));
+        if !event.kind.is_access() && event.paths.iter().any(ours) {
+            // Lleno significa que ya hay un aviso sin atender.
+            let _ = tx.try_send(());
+        }
+    })?;
+    let folders = [path.parent(), real.parent()];
+    for (index, folder) in folders.iter().enumerate() {
+        if let Some(folder) = folder
+            && !folders[..index].contains(&Some(folder))
+        {
+            watcher.watch(folder, RecursiveMode::NonRecursive)?;
+        }
+    }
+    Ok((watcher, rx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +221,28 @@ mod tests {
             Config::default()
         );
         assert!(Config::load(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn saving_the_file_is_noticed() {
+        let folder = std::env::temp_dir().join(format!("rusterm-{}-vigilar", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.toml");
+        let (_watcher, changes) = watch(&path).unwrap();
+        let noticed = || {
+            (0..500).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                changes.try_recv().is_ok()
+            })
+        };
+        fs::write(&path, "a").unwrap();
+        assert!(noticed(), "archivo nuevo");
+        // Como guardan muchos editores: escribir aparte y renombrar.
+        fs::write(folder.join("otro"), "b").unwrap();
+        while changes.try_recv().is_ok() {}
+        fs::rename(folder.join("otro"), &path).unwrap();
+        assert!(noticed(), "archivo sustituido");
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

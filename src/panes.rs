@@ -164,7 +164,7 @@ impl MainView {
                 theme::MUTED
             }))
             .cursor(CursorStyle::OpenHand)
-            .children(self.tab_icon(id, px(12.)))
+            .children(self.tab_icon(id, px(12.), cx))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(
                 button("separate", "square-arrow-out-up-right").on_click(cx.listener(

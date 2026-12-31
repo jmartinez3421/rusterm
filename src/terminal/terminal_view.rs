@@ -25,13 +25,17 @@ use gpui::{
 };
 
 use super::{
+    commands::{commands, nth_command, output},
     input::{self, Mods, ScrollAction},
     pty_session::{PtySession, SessionEvent},
     search::{Match, Searcher},
     terminal_element::TerminalElement,
 };
 use crate::{
-    app::{Copy, Find, FindNewer, FindOlder, Paste, SelectAll},
+    app::{
+        Copy, CopyOutput, Find, FindNewer, FindOlder, NextCommand, Paste, PreviousCommand,
+        SelectAll,
+    },
     autocomplete::{Autocomplete, Candidates, Engine},
     config::Config,
     links::{Link, Probe, Target, editor},
@@ -153,6 +157,9 @@ pub struct TerminalView {
     link_position: Option<Point<Pixels>>,
     link_task: Option<Task<()>>,
     search: Option<Search>,
+    /// Orden elegida, contando desde la última: así sigue siendo la misma aunque se recorte el
+    /// historial.
+    selected_command: Option<usize>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -210,6 +217,7 @@ impl TerminalView {
             link_position: None,
             link_task: None,
             search: None,
+            selected_command: None,
             _subscriptions: subscriptions,
         }
     }
@@ -295,6 +303,7 @@ impl TerminalView {
             }
             SessionEvent::LineChanged => self.update_input(cx),
             SessionEvent::CommandStarted(command) => {
+                self.selected_command = None;
                 self.command_started = Some(cx.background_executor().now());
                 cx.emit(TerminalEvent::CommandStarted);
                 let command = command.clone().or_else(|| self.suggestion.input.clone());
@@ -372,8 +381,12 @@ impl TerminalView {
             // Falla solo si la terminal ya se ha cerrado.
             let _ = view.update(cx, |view, cx| {
                 if !Arc::ptr_eq(&view.suggestion.candidates, &candidates) {
+                    let icon = view.project_icon();
                     view.suggestion.candidates = candidates;
                     view.update_suggestion(cx);
+                    if icon != view.project_icon() {
+                        cx.emit(TerminalEvent::LabelChanged);
+                    }
                 }
             });
         }));
@@ -744,6 +757,7 @@ impl TerminalView {
 
     /// Envía lo que ha escrito el usuario: vuelve al final y quita la selección.
     fn type_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.selected_command = None;
         let session = self.session.read(cx);
         {
             let mut term = session.term().lock();
@@ -767,6 +781,10 @@ impl TerminalView {
         let keystroke = &event.keystroke;
         let mods = mods(keystroke.modifiers);
         if self.suggestion_key(&keystroke.key, mods, cx) {
+            return cx.stop_propagation();
+        }
+        if keystroke.key == "escape" && self.selected_command.take().is_some() {
+            cx.notify();
             return cx.stop_propagation();
         }
         let mode = self.mode(cx);
@@ -797,6 +815,60 @@ impl TerminalView {
             self.type_bytes(bytes, cx);
             cx.stop_propagation();
         }
+    }
+
+    pub(super) fn selected_command(&self) -> Option<usize> {
+        self.selected_command
+    }
+
+    /// Icono del proyecto en el que está.
+    pub fn project_icon(&self) -> Option<&'static str> {
+        self.suggestion.candidates.icon()
+    }
+
+    /// Elige la orden anterior o la siguiente y la lleva a la vista. Después de la última vuelve
+    /// al final.
+    fn step_command(&mut self, older: bool, window: &Window, cx: &mut Context<Self>) {
+        let mut term = self.session.read(cx).term().lock();
+        let commands = commands(&term);
+        if commands.is_empty() {
+            drop(term);
+            return window.play_system_bell();
+        }
+        self.selected_command = match (self.selected_command, older) {
+            (None, true) => Some(0),
+            (Some(back), true) => Some((back + 1).min(commands.len() - 1)),
+            (Some(back), false) => back.checked_sub(1),
+            (None, false) => None,
+        };
+        match self.selected_command {
+            Some(back) => {
+                let prompt = commands[commands.len() - 1 - back].prompt;
+                let offset = term.grid().display_offset() as i32;
+                if !(-offset..term.screen_lines() as i32 - offset).contains(&prompt) {
+                    let wanted = (-prompt).clamp(0, term.history_size() as i32);
+                    term.scroll_display(Scroll::Delta(wanted - offset));
+                }
+            }
+            None => term.scroll_display(Scroll::Bottom),
+        }
+        drop(term);
+        cx.notify();
+    }
+
+    /// Copia lo que escribió la orden elegida, o la última. La señala para que se vea cuál es.
+    fn copy_output(&mut self, _: &CopyOutput, window: &mut Window, cx: &mut Context<Self>) {
+        let back = self.selected_command.unwrap_or(0);
+        let text = {
+            let term = self.session.read(cx).term().lock();
+            nth_command(&term, back).and_then(|command| output(&term, &command))
+        };
+        let Some(text) = text else {
+            return window.play_system_bell();
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.selected_command = Some(back);
+        cx.notify();
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -1119,6 +1191,13 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::copy_output))
+            .on_action(cx.listener(|view, _: &PreviousCommand, window, cx| {
+                view.step_command(true, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &NextCommand, window, cx| {
+                view.step_command(false, window, cx);
+            }))
             .on_action(cx.listener(|view, _: &FindOlder, window, cx| {
                 if view.search.is_some() {
                     view.step_match(false, cx);
@@ -1664,5 +1743,43 @@ mod tests {
             cx.executor().advance_clock(SEARCH_DELAY * 2);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[gpui::test]
+    fn commands_can_be_visited_and_their_output_copied(cx: &mut TestAppContext) {
+        let (view, cx) = open_zsh("ordenes", cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-up", PreviousCommand, None),
+                KeyBinding::new("cmd-down", NextCommand, None),
+                KeyBinding::new("cmd-shift-c", CopyOutput, None),
+            ]);
+        });
+        for (command, last) in [
+            ("seq -f 'n%g.' 1 200", "n200."),
+            ("echo dos; echo tres", "tres"),
+        ] {
+            cx.simulate_input(command);
+            wait_for_input(&view, cx, command);
+            cx.simulate_keystrokes("enter");
+            wait_for(&view, cx, last);
+            wait_for_input(&view, cx, "");
+        }
+        cx.simulate_keystrokes("cmd-shift-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("dos\ntres"));
+
+        cx.simulate_keystrokes("cmd-up");
+        assert!(screen(&view, cx).contains("seq -f"), "la lleva a la vista");
+        cx.simulate_keystrokes("cmd-up cmd-shift-c");
+        let copied = clipboard(cx).unwrap();
+        assert!(copied.starts_with("n1.\nn2.") && copied.ends_with("n200."));
+
+        cx.simulate_keystrokes("cmd-down");
+        view.read_with(cx, |view, _| assert_eq!(view.selected_command, Some(0)));
+        cx.simulate_keystrokes("cmd-down");
+        view.read_with(cx, |view, _| assert_eq!(view.selected_command, None));
+        assert!(screen(&view, cx).contains("tres"));
+        cx.simulate_keystrokes("cmd-up escape");
+        view.read_with(cx, |view, _| assert_eq!(view.selected_command, None));
     }
 }

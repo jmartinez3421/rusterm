@@ -6,7 +6,7 @@ use gpui::{AssetSource, Hsla, IntoElement, ParentElement, Pixels, SharedString, 
 
 macro_rules! icons {
     (offered: [$($offered:literal),* $(,)?], controls: [$($control:literal),* $(,)?] $(,)?) => {
-        /// Iconos que se pueden elegir, de Lucide, en el orden en que se ofrecen.
+        /// Iconos que se pueden elegir, de Lucide y Simple Icons, en el orden en que se ofrecen.
         pub const NAMES: &[&str] = &[$($offered),*];
 
         icons!(@files $($offered,)* $($control,)*);
@@ -69,7 +69,7 @@ icons!(offered: [
     "smartphone",
     "monitor",
     "bot",
-    "bell",
+    "bell", "brand-rust", "brand-node", "brand-bun", "brand-deno", "brand-typescript", "brand-react", "brand-dotnet", "brand-python", "brand-go", "brand-docker", "brand-flutter", "brand-ruby", "brand-php", "brand-swift",
 ], controls: ["x", "chevron-up", "chevron-down", "square-arrow-out-up-right"]);
 
 /// Más largo que cualquier emoji compuesto (familias, banderas).

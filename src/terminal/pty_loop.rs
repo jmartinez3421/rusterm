@@ -27,6 +27,7 @@ use alacritty_terminal::{
 use polling::{Event as Interest, Events, PollMode, Poller};
 
 use super::{
+    commands::Marker,
     osc::{OscMark, OscScanner},
     process,
 };
@@ -226,6 +227,7 @@ struct PtyLoop {
     term: Arc<FairMutex<Term<Listener>>>,
     parser: Processor,
     scanner: OscScanner,
+    marker: Marker,
     buffer: Box<[u8]>,
     writes: VecDeque<Cow<'static, [u8]>>,
     /// Bytes ya escritos del primer elemento de `writes`.
@@ -259,6 +261,7 @@ impl PtyLoop {
             term,
             parser: Processor::new(),
             scanner: OscScanner::default(),
+            marker: Marker::default(),
             buffer: vec![0; READ_BUDGET].into_boxed_slice(),
             writes: VecDeque::new(),
             written: 0,
@@ -373,6 +376,7 @@ impl PtyLoop {
             let mut term = self.term.lock();
             while let Some((consumed, mark)) = self.scanner.next_mark(rest) {
                 self.parser.advance(&mut *term, &rest[..consumed]);
+                self.marker.mark(&mut term, &mark);
                 marks.push(PtyEvent::Mark {
                     mark,
                     cursor: term.grid().cursor.point,

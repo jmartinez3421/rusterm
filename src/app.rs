@@ -6,17 +6,18 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use gpui::{
-    Action, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, OsAction, TaskExt,
-    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, point, px,
-    size,
+    Action, App, AppContext, AsyncApp, Bounds, KeyBinding, Menu, MenuItem, OsAction, TaskExt,
+    TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, point, px, size,
 };
 
 use crate::{
     autocomplete::{Autocomplete, Engine},
-    config::Config,
+    config::{self, Config},
     main_view::MainView,
     sidebar::{icon::Assets, store::Store},
     terminal::pty_session::{install_integration, launch_directory, shell_options},
@@ -34,6 +35,11 @@ actions!(
         Find,
         FindOlder,
         FindNewer,
+        PreviousCommand,
+        NextCommand,
+        CopyOutput,
+        Hide,
+        HideOthers,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -84,6 +90,8 @@ pub fn run() {
 
             cx.set_app_identity("dev.rusterm.app", "Rusterm");
             cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Hide, cx| cx.hide());
+            cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -91,78 +99,9 @@ pub fn run() {
             })
             .detach();
             migrate_config(&config_root());
-            let loaded = Config::load(&config_directory().join("config.toml"));
-            let mut problems: Vec<String> = Vec::new();
-            let config = loaded.unwrap_or_else(|error| {
-                problems.push(format!("{error:#}"));
-                Config::default()
-            });
-            if let Err(error) = bind_keys(&config, cx) {
-                problems.push(format!("{error:#}"));
-            }
-            if let Some(color) = config.background.rgb() {
-                theme::set_background(color);
-            }
-            let integration = config
-                .shell
-                .integration
-                .then(|| install_integration(config_directory().join("shell")))
-                .flatten();
-            let window_background = if config.background.opacity < 1. {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            };
-            cx.set_global(config);
-
-            cx.set_menus([
-                Menu::new("Rusterm").items([MenuItem::action("Salir de Rusterm", Quit)]),
-                Menu::new("Edición").items([
-                    MenuItem::os_action("Copiar", Copy, OsAction::Copy),
-                    MenuItem::os_action("Pegar", Paste, OsAction::Paste),
-                    MenuItem::os_action("Seleccionar todo", SelectAll, OsAction::SelectAll),
-                    MenuItem::separator(),
-                    MenuItem::action("Buscar", Find),
-                    MenuItem::action("Coincidencia anterior", FindOlder),
-                    MenuItem::action("Coincidencia siguiente", FindNewer),
-                ]),
-                Menu::new("Terminal").items([
-                    MenuItem::action("Nueva terminal", NewTerminal),
-                    MenuItem::action("Fijar o soltar", TogglePin),
-                    MenuItem::action("Renombrar", RenameTerminal),
-                    MenuItem::action("Cambiar icono…", ChangeTerminalIcon),
-                    MenuItem::separator(),
-                    MenuItem::action("Cerrar", CloseTerminal),
-                ]),
-                Menu::new("Paneles").items([
-                    MenuItem::action("Dividir a la derecha", SplitRight),
-                    MenuItem::action("Dividir hacia abajo", SplitDown),
-                    MenuItem::separator(),
-                    MenuItem::action("Panel siguiente", NextPane),
-                    MenuItem::action("Panel anterior", PreviousPane),
-                    MenuItem::action("Cambiar entre fila y columna", FlipSplit),
-                    MenuItem::action("Separar este panel", SeparatePane),
-                ]),
-                Menu::new("Espacio").items([
-                    MenuItem::action("Nuevo Espacio", AddSpace),
-                    MenuItem::action("Renombrar", RenameSpace),
-                    MenuItem::action("Cambiar icono…", ChangeSpaceIcon),
-                    MenuItem::action("Cambiar color", RecolorSpace),
-                    MenuItem::action("Eliminar", RemoveSpace),
-                    MenuItem::separator(),
-                    MenuItem::action("Siguiente", NextSpace),
-                    MenuItem::action("Anterior", PreviousSpace),
-                ]),
-                Menu::new("Ventana").items([
-                    MenuItem::action("Mostrar u ocultar la barra", ToggleSidebar),
-                    MenuItem::separator(),
-                    MenuItem::action("Aumentar letra", ZoomIn),
-                    MenuItem::action("Reducir letra", ZoomOut),
-                    MenuItem::action("Tamaño normal", ZoomReset),
-                    MenuItem::separator(),
-                    MenuItem::action("Minimizar", Minimize),
-                ]),
-            ]);
+            let config_path = config_directory().join("config.toml");
+            let problems = apply_config(Config::load(&config_path), cx);
+            let integration = install_integration(config_directory().join("shell"));
 
             cx.set_global(Autocomplete(Arc::new(Engine::new(
                 config_directory().join("completions"),
@@ -180,36 +119,154 @@ pub fn run() {
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(11.))),
                 }),
-                window_background,
+                window_background: window_background(cx),
                 ..Default::default()
             };
-            cx.open_window(options, move |window, cx| {
+            let opening = cx.open_window(options, move |window, cx| {
                 cx.new(|cx| {
                     let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
                     let launch = launch_directory();
-                    let shell = Rc::new(move |cwd: Option<&Path>| {
-                        shell_options(cwd.or(launch.as_deref()), integration.as_deref())
+                    let shell = Rc::new(move |cwd: Option<&Path>, cx: &App| {
+                        let enabled = Config::get(cx).shell.integration;
+                        let integration = integration.as_deref().filter(|_| enabled);
+                        shell_options(cwd.or(launch.as_deref()), integration)
                     });
-                    let view = MainView::new(workspace, store, shell, window, cx);
-                    if !problems.is_empty() {
-                        view.report_config_error(&problems.join("\n"), window, cx);
-                    }
+                    let mut view = MainView::new(workspace, store, shell, window, cx);
+                    view.show_problems(&problems, cx);
                     view
                 })
-            })
-            .detach_and_log_err(cx);
+            });
+            cx.spawn(async move |cx| follow_config(config_path, opening.await?, cx).await)
+                .detach_and_log_err(cx);
             cx.activate(true);
         });
 }
 
+/// Pone en marcha una configuración. Si no se puede leer, sigue la que hubiera. Devuelve lo que
+/// haya que contarle al usuario.
+pub fn apply_config(loaded: anyhow::Result<Config>, cx: &mut App) -> Vec<String> {
+    let mut problems = Vec::new();
+    let config = loaded.unwrap_or_else(|error| {
+        problems.push(format!("{error:#}"));
+        Config::get(cx)
+    });
+    cx.clear_key_bindings();
+    if let Err(error) = bind_keys(&config, cx) {
+        problems.push(format!("{error:#}"));
+    }
+    if let Some(color) = config.background.rgb() {
+        theme::set_background(color);
+    }
+    cx.set_global(config);
+    // Los menús muestran los atajos.
+    set_menus(cx);
+    problems
+}
+
+pub fn window_background(cx: &App) -> WindowBackgroundAppearance {
+    if Config::get(cx).background.opacity < 1. {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// Aplica los cambios de `config.toml` según se guardan.
+async fn follow_config(
+    path: PathBuf,
+    window: WindowHandle<MainView>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    let (_watcher, changes) = config::watch(&path)?;
+    while changes.recv().await.is_ok() {
+        // Un guardado puede ser varios cambios seguidos.
+        cx.background_executor().timer(SETTLE).await;
+        while changes.try_recv().is_ok() {}
+        let path = path.clone();
+        let loaded = cx
+            .background_spawn(async move { Config::load(&path) })
+            .await;
+        window.update(cx, |main, window, cx| {
+            main.reload_config(loaded, window, cx)
+        })?;
+    }
+    Ok(())
+}
+
+/// Espera tras un cambio del archivo antes de leerlo.
+const SETTLE: Duration = Duration::from_millis(100);
+
+fn set_menus(cx: &mut App) {
+    cx.set_menus([
+        Menu::new("Rusterm").items([
+            MenuItem::action("Ocultar Rusterm", Hide),
+            MenuItem::action("Ocultar otras", HideOthers),
+            MenuItem::separator(),
+            MenuItem::action("Salir de Rusterm", Quit),
+        ]),
+        Menu::new("Edición").items([
+            MenuItem::os_action("Copiar", Copy, OsAction::Copy),
+            MenuItem::os_action("Pegar", Paste, OsAction::Paste),
+            MenuItem::os_action("Seleccionar todo", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Buscar", Find),
+            MenuItem::action("Coincidencia anterior", FindOlder),
+            MenuItem::action("Coincidencia siguiente", FindNewer),
+        ]),
+        Menu::new("Terminal").items([
+            MenuItem::action("Nueva terminal", NewTerminal),
+            MenuItem::action("Fijar o soltar", TogglePin),
+            MenuItem::action("Renombrar", RenameTerminal),
+            MenuItem::action("Cambiar icono…", ChangeTerminalIcon),
+            MenuItem::separator(),
+            MenuItem::action("Orden anterior", PreviousCommand),
+            MenuItem::action("Orden siguiente", NextCommand),
+            MenuItem::action("Copiar la salida de la orden", CopyOutput),
+            MenuItem::separator(),
+            MenuItem::action("Cerrar", CloseTerminal),
+        ]),
+        Menu::new("Paneles").items([
+            MenuItem::action("Dividir a la derecha", SplitRight),
+            MenuItem::action("Dividir hacia abajo", SplitDown),
+            MenuItem::separator(),
+            MenuItem::action("Panel siguiente", NextPane),
+            MenuItem::action("Panel anterior", PreviousPane),
+            MenuItem::action("Cambiar entre fila y columna", FlipSplit),
+            MenuItem::action("Separar este panel", SeparatePane),
+        ]),
+        Menu::new("Espacio").items([
+            MenuItem::action("Nuevo Espacio", AddSpace),
+            MenuItem::action("Renombrar", RenameSpace),
+            MenuItem::action("Cambiar icono…", ChangeSpaceIcon),
+            MenuItem::action("Cambiar color", RecolorSpace),
+            MenuItem::action("Eliminar", RemoveSpace),
+            MenuItem::separator(),
+            MenuItem::action("Siguiente", NextSpace),
+            MenuItem::action("Anterior", PreviousSpace),
+        ]),
+        Menu::new("Ventana").items([
+            MenuItem::action("Mostrar u ocultar la barra", ToggleSidebar),
+            MenuItem::separator(),
+            MenuItem::action("Aumentar letra", ZoomIn),
+            MenuItem::action("Reducir letra", ZoomOut),
+            MenuItem::action("Tamaño normal", ZoomReset),
+            MenuItem::separator(),
+            MenuItem::action("Minimizar", Minimize),
+        ]),
+    ]);
+}
+
 /// Atajos que se pueden cambiar en `[keys]` de `config.toml`.
-pub const SHORTCUTS: [(&str, &str); 14] = [
+pub const SHORTCUTS: [(&str, &str); 17] = [
     ("new_terminal", "cmd-t"),
     ("close_terminal", "cmd-w"),
     ("rename_terminal", "cmd-r"),
     ("find", "cmd-f"),
     ("find_older", "cmd-g"),
     ("find_newer", "cmd-shift-g"),
+    ("previous_command", "cmd-up"),
+    ("next_command", "cmd-down"),
+    ("copy_output", "cmd-shift-c"),
     ("toggle_pin", "cmd-d"),
     ("toggle_sidebar", "cmd-s"),
     ("split_right", "cmd-alt-d"),
@@ -228,6 +285,9 @@ fn shortcut_action(name: &str) -> Option<Box<dyn Action>> {
         "find" => Box::new(Find),
         "find_older" => Box::new(FindOlder),
         "find_newer" => Box::new(FindNewer),
+        "previous_command" => Box::new(PreviousCommand),
+        "next_command" => Box::new(NextCommand),
+        "copy_output" => Box::new(CopyOutput),
         "toggle_pin" => Box::new(TogglePin),
         "toggle_sidebar" => Box::new(ToggleSidebar),
         "split_right" => Box::new(SplitRight),
@@ -247,6 +307,8 @@ pub fn bind_keys(config: &Config, cx: &mut App) -> anyhow::Result<()> {
     ];
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-c", Copy, None),
         KeyBinding::new("cmd-v", Paste, None),

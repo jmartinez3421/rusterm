@@ -15,6 +15,8 @@ Requiere Rust estable, Xcode y `xcodebuild -downloadComponent MetalToolchain`. S
 | `Cmd+D` | Fijar o soltar la terminal |
 | `Cmd+R`, doble clic | Renombrarla |
 | `Cmd+F`, `Cmd+G` / `Cmd+Mayús+G` | Buscar en el historial; coincidencia anterior / siguiente |
+| `Cmd+↑/↓` | Ir a la orden anterior / siguiente |
+| `Cmd+Mayús+C` | Copiar la salida de la orden elegida, o de la última |
 | `Cmd +` / `Cmd -` / `Cmd 0` | Tamaño de letra |
 | Arrastrar una terminal al contenido | Dividir la ventana, hasta 4 paneles |
 | `Cmd+Opt+D` / `Cmd+Opt+Mayús+D` | Dividir a la derecha / hacia abajo |
@@ -31,6 +33,6 @@ En la barra, un anillo indica que una orden sigue en marcha; un punto verde o ro
 
 Al cerrar se conserva todo menos los procesos: Espacios, terminales, nombres, carpetas y divisiones.
 
-La configuración es opcional: [ejemplo completo](docs/config.example.toml).
+La configuración es opcional y se aplica al guardarla: [ejemplo completo](docs/config.example.toml).
 
-JetBrains Mono se distribuye con su licencia [OFL](assets/fonts/OFL.txt); los iconos son de [Lucide](https://lucide.dev), con licencia [ISC](assets/icons/LICENSE).
+JetBrains Mono se distribuye con su licencia [OFL](assets/fonts/OFL.txt); los iconos son de [Lucide](https://lucide.dev), con licencia [ISC](assets/icons/LICENSE), y de [Simple Icons](https://simpleicons.org), con licencia [CC0](assets/icons/LICENSE-simple-icons.md). Las marcas son de sus dueños.

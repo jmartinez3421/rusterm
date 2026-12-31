@@ -8,6 +8,7 @@ mod git;
 mod history;
 mod make;
 mod node;
+mod project;
 mod provider;
 
 use std::{
@@ -29,6 +30,14 @@ const MAX_CACHED_DIRECTORIES: usize = 64;
 pub struct Candidates {
     project: Vec<String>,
     standard: Vec<String>,
+    icon: Option<&'static str>,
+}
+
+impl Candidates {
+    /// Icono que corresponde al proyecto.
+    pub fn icon(&self) -> Option<&'static str> {
+        self.icon
+    }
 }
 
 struct Cached {
@@ -90,7 +99,9 @@ impl Engine {
         for provider in &self.providers {
             provider.scan(directory, &mut scan);
         }
+        let icon = project::icon(directory, &mut scan);
         let candidates = Arc::new(Candidates {
+            icon,
             project: scan.project,
             standard: scan.standard,
         });

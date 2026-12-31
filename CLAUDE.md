@@ -12,6 +12,7 @@ Se construye por fases; no se empieza una sin cerrar la anterior.
 | `gpui` | 0.3.0 | Crate oficial (`zed-industries/gpui`). Pre-1.0: rompe API entre versiones menores |
 | `gpui_platform` | 0.3.0 | Backend por plataforma. Desde 0.3 es obligatorio para arrancar la app |
 | `alacritty_terminal` | 0.26.0 | `Term`, `Grid`, selección, `tty`. Reexporta `vte` 0.15 |
+| `notify` | 9.0 | Solo para `config.toml`. Los proyectos se comprueban por fecha |
 | `toml` / `serde_json` / `regex` | 1.2 / 1 / 1.13 | `serde_json` con `preserve_order`: los scripts salen en el orden del archivo |
 
 Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la última estable).
@@ -35,6 +36,7 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **Al abrir el panel de emojis la ventana deja de estar activa**, y gpui lo comunica como pérdida de foco (`on_blur`).
 - **Las notificaciones de macOS solo salen de un `.app`**: con `cargo run`, gpui las descarta sin error.
 - **Las teclas que un campo de texto no usa suben hasta el terminal** que lo contiene. `TerminalView::on_key_down` comprueba que el foco es suyo.
+- **Un número de línea no identifica nada a la larga:** con el historial lleno, `history_size` ya no crece aunque el texto se desplace. `commands.rs` marca las propias celdas con un bit libre de `Flags`.
 - **Compilar en macOS** necesita Xcode con el compilador `metal`. Desde Xcode 26 se instala aparte: `xcodebuild -downloadComponent MetalToolchain`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
 
 ## Arquitectura
@@ -51,6 +53,7 @@ src/
     pty_session.rs   Entity de sesión: Term + PTY + ciclo de vida
     pty_loop.rs      hilo de E/S del PTY
     osc.rs           escáner de OSC 7 / 133 (puro)
+    commands.rs      dónde empieza y acaba cada orden, marcado en las celdas
     search.rs        búsqueda en la grilla y el historial, por trozos
     snapshot.rs      Grid -> filas y runs pintables (puro)
     terminal_view.rs foco, eventos, IME
@@ -67,6 +70,7 @@ src/
     swipe.rs         scroll horizontal -> cambio de Espacio (puro)
   autocomplete/
     mod.rs           Engine: caché por fechas, historial y elección de la sugerencia
+    project.rs       icono según el proyecto
     provider.rs      trait ContextProvider y Scan (toda lectura pasa por él y queda fechada)
     cargo, node, dotnet, docker, make, git, generic
   links/
@@ -74,7 +78,7 @@ src/
     detect.rs        URLs y rutas (puro, regex)
     resolve.rs       de texto a archivo existente
     editor.rs        plantillas y lanzamiento del editor
-  config.rs          ~/.config/rusterm/config.toml, leído al arrancar
+  config.rs          ~/.config/rusterm/config.toml, y el vigilante que lo aplica al guardarlo
 assets/shell/zshenv.zsh   integración de zsh: OSC 133 y OSC 6973 (línea en edición)
 assets/completions/       definiciones incluidas, mismo formato que las del usuario
 assets/app-icon/          icono de la app; tras tocar icon.svg, `scripts/app-icon.sh` rehace el .icns

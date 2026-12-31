@@ -1,4 +1,5 @@
 # ~/.config/rusterm/config.toml
+# Los cambios se aplican al guardar, sin reiniciar.
 # Todo es opcional: estos son los valores por defecto, salvo donde se indica.
 
 # Editor para Cmd+clic. Por defecto, el primero instalado de Zed, Cursor, VS Code o WebStorm.
@@ -7,6 +8,7 @@
 # editor = "$EDITOR +{line} {file}"   # en una terminal nueva
 
 confirm_close = true   # preguntar antes de cerrar algo que está en marcha
+auto_icons = true      # icono según el proyecto en las terminales sin uno propio
 
 [font]
 family = "JetBrains Mono"
@@ -26,6 +28,9 @@ rename_terminal = "cmd-r"
 find = "cmd-f"
 find_older = "cmd-g"
 find_newer = "cmd-shift-g"
+previous_command = "cmd-up"
+next_command = "cmd-down"
+copy_output = "cmd-shift-c"
 toggle_pin = "cmd-d"
 toggle_sidebar = "cmd-s"
 split_right = "cmd-alt-d"

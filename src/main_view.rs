@@ -1,14 +1,19 @@
 //! Vista raíz: une el modelo de Espacios con las terminales y coloca la barra lateral.
 
-use std::{collections::HashMap, path::Path, rc::Rc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use alacritty_terminal::tty;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle,
     Focusable, InteractiveElement, IntoElement, MouseButton, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render, ScrollDelta,
-    ScrollEvent, SharedString, Styled, Subscription, SystemNotification, Task, Window, canvas, div,
-    px,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    SystemNotification, Task, Window, canvas, div, px,
 };
 
 use crate::{
@@ -16,12 +21,14 @@ use crate::{
         ActivateTab, AddSpace, ChangeSpaceIcon, ChangeTerminalIcon, CloseTerminal, FlipSplit,
         Minimize, NewTerminal, NextPane, NextSpace, PreviousPane, PreviousSpace, Quit,
         RecolorSpace, RemoveSpace, RenameSpace, RenameTerminal, SeparatePane, SplitDown,
-        SplitRight, TogglePin, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+        SplitRight, TogglePin, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset, apply_config,
+        window_background,
     },
+    autocomplete::Autocomplete,
     config::{Config, Zoom},
     panes::edge_at,
     sidebar::{
-        SIDEBAR_WIDTH,
+        SIDEBAR_WIDTH, icon,
         icon_picker::{IconPicker, PickerEvent},
         space_mark,
         split::{Axis, Edge, MAX_PANES, Split},
@@ -47,7 +54,7 @@ const NOTABLE: Duration = Duration::from_secs(1);
 const NOTIFY: Duration = Duration::from_secs(10);
 
 /// Crea las opciones del shell para un directorio.
-pub type ShellFactory = Rc<dyn Fn(Option<&Path>) -> tty::Options>;
+pub type ShellFactory = Rc<dyn Fn(Option<&Path>, &App) -> tty::Options>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditTarget {
@@ -116,6 +123,10 @@ pub struct MainView {
     /// Separador que se está moviendo.
     resizing: Option<usize>,
     content_bounds: Bounds<Pixels>,
+    /// Problema que contar al pie de la ventana.
+    notice: Option<SharedString>,
+    /// Icono según el proyecto de lo restaurado que aún no se ha abierto.
+    restored_icons: HashMap<TabId, &'static str>,
     _activation: Subscription,
 }
 
@@ -163,12 +174,15 @@ impl MainView {
             drop_target: None,
             resizing: None,
             content_bounds: Bounds::default(),
+            notice: None,
+            restored_icons: HashMap::new(),
             _activation: cx.observe_window_activation(window, |view, window, cx| {
                 view.mark_seen(window);
                 cx.notify();
             }),
         };
         cx.set_global(Zoom(view.workspace.zoom));
+        view.find_restored_icons(cx);
         // Lo que estaba a la vista al cerrar vuelve a estarlo.
         if view.workspace.space().active().is_some() {
             view.sync(window, cx);
@@ -181,6 +195,44 @@ impl MainView {
                 .unwrap_or(true)
         });
         view
+    }
+
+    /// Lo restaurado espera apagado, pero su icono se puede saber por la carpeta.
+    fn find_restored_icons(&self, cx: &mut Context<Self>) {
+        let Some(engine) = cx.try_global::<Autocomplete>().map(|it| it.0.clone()) else {
+            return;
+        };
+        let folders: Vec<(TabId, PathBuf)> = self
+            .workspace
+            .spaces()
+            .iter()
+            .flat_map(Space::tabs)
+            .filter_map(|tab| Some((tab.id, tab.cwd.clone()?)))
+            .collect();
+        let icons = cx.background_spawn(async move {
+            let icon = |(id, folder): (TabId, PathBuf)| Some((id, engine.scan(&folder).icon()?));
+            folders.into_iter().filter_map(icon).collect()
+        });
+        cx.spawn(async move |view, cx| {
+            let icons = icons.await;
+            // Falla solo si la ventana ya no existe.
+            let _ = view.update(cx, |view, cx| {
+                view.restored_icons = icons;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Icono según el proyecto en el que está una terminal.
+    pub fn project_icon(&self, id: TabId, cx: &App) -> Option<&'static str> {
+        if !Config::get(cx).auto_icons {
+            return None;
+        }
+        match self.terminals.get(&id) {
+            Some(terminal) => terminal.view.read(cx).project_icon(),
+            None => self.restored_icons.get(&id).copied(),
+        }
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -384,7 +436,7 @@ impl MainView {
         let Some(tab) = self.workspace.tab(id) else {
             return;
         };
-        let options = (self.shell)(tab.cwd.as_deref());
+        let options = (self.shell)(tab.cwd.as_deref(), cx);
         let command = tab.command.clone();
         let view = cx.new(|cx| TerminalView::new(options, window, cx));
         if let Some(command) = command {
@@ -871,15 +923,56 @@ impl MainView {
         (editing.target == target).then(|| editing.editor.clone())
     }
 
-    /// Avisa de un problema con `config.toml`. La app sigue con los valores por defecto.
-    pub fn report_config_error(&self, detail: &str, window: &mut Window, cx: &mut Context<Self>) {
-        drop(window.prompt(
-            PromptLevel::Warning,
-            "Hay un error en config.toml",
-            Some(detail),
-            &["Entendido"],
-            cx,
-        ));
+    /// Cuenta lo que no se entiende de `config.toml`, sin interrumpir. Sin problemas, lo retira.
+    pub fn show_problems(&mut self, problems: &[String], cx: &mut Context<Self>) {
+        self.notice = (!problems.is_empty())
+            .then(|| format!("config.toml: {}", problems.join(" · ").replace('\n', " ")).into());
+        cx.notify();
+    }
+
+    /// Aplica `config.toml` recién guardado.
+    pub fn reload_config(
+        &mut self,
+        loaded: anyhow::Result<Config>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let problems = apply_config(loaded, cx);
+        self.show_problems(&problems, cx);
+        window.set_background_appearance(window_background(cx));
+        // Las terminales no se repintan solas: no ha cambiado su contenido.
+        window.refresh();
+    }
+
+    fn render_notice(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let notice = self.notice.clone()?;
+        let close = div()
+            .id("close-notice")
+            .flex_none()
+            .p(px(3.))
+            .rounded(px(4.))
+            .hover(|style| style.bg(theme::hsla(theme::active())))
+            .child(icon::control("x", px(12.), theme::hsla(theme::MUTED)))
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.notice = None;
+                cx.notify();
+            }));
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .m(px(8.))
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(theme::hsla(theme::hover()))
+                .text_size(px(12.))
+                .text_color(theme::hsla(theme::ERROR))
+                .child(div().flex_1().min_w_0().child(notice))
+                .child(close),
+        )
     }
 
     fn remove_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1160,7 +1253,8 @@ impl Render for MainView {
                     .flex()
                     .flex_col()
                     .child(titlebar)
-                    .child(content),
+                    .child(content)
+                    .children(self.render_notice(cx)),
             )
             .children(self.render_overlay(cx))
     }
@@ -1168,7 +1262,7 @@ impl Render for MainView {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, time::Instant};
+    use std::{fs, time::Instant};
 
     use gpui::{
         EntityInputHandler, Modifiers, TestAppContext, TouchPhase, VisualTestContext, point,
@@ -1206,7 +1300,7 @@ mod tests {
         script: &'static str,
         cx: &'a mut TestAppContext,
     ) -> (Entity<MainView>, &'a mut VisualTestContext) {
-        let shell: ShellFactory = Rc::new(move |cwd| tty::Options {
+        let shell: ShellFactory = Rc::new(move |cwd, _| tty::Options {
             shell: Some(tty::Shell::new(
                 "/bin/sh".into(),
                 vec!["-c".into(), script.into()],
@@ -1994,5 +2088,70 @@ mod tests {
         let (view, cx) = window(&path, "echo listo; cat", cx);
         assert_eq!(visible(&view, cx), [0, 1]);
         view.read_with(cx, |view, _| assert_eq!(view.terminals.len(), 2));
+    }
+
+    #[gpui::test]
+    fn the_configuration_changes_without_restarting(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("config-viva", "", cx);
+        let reload = |cx: &mut VisualTestContext, loaded: anyhow::Result<Config>| {
+            view.update_in(cx, |view, window, cx| {
+                view.reload_config(loaded, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let mut config = Config {
+            keys: [("new_terminal".to_owned(), "cmd-n".to_owned())].into(),
+            ..Default::default()
+        };
+        config.font.size = 20.;
+        reload(cx, Ok(config));
+        cx.update(|_, cx| assert_eq!(Config::font_size(cx), 20.));
+        cx.simulate_keystrokes("cmd-t");
+        assert_eq!(rows(&view, cx).1.len(), 1, "el atajo anterior ya no vale");
+        cx.simulate_keystrokes("cmd-n");
+        assert_eq!(rows(&view, cx).1.len(), 2);
+
+        // Con un error se cuenta y se sigue como estaba.
+        reload(cx, Err(anyhow::anyhow!("línea 3")));
+        view.read_with(cx, |view, cx| {
+            assert!(view.notice.as_ref().unwrap().contains("línea 3"));
+            assert_eq!(Config::font_size(cx), 20.);
+        });
+        reload(cx, Ok(Config::default()));
+        view.read_with(cx, |view, _| assert!(view.notice.is_none()));
+        cx.simulate_keystrokes("cmd-t");
+        assert_eq!(rows(&view, cx).1.len(), 3);
+    }
+
+    #[gpui::test]
+    fn icons_follow_the_project(cx: &mut TestAppContext) {
+        let project = state_path("proyecto-icono");
+        let project = project.parent().unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join("Cargo.toml"), "").unwrap();
+        cx.update(|cx| {
+            let engine = crate::autocomplete::Engine::new("/no/existe".into());
+            cx.set_global(Autocomplete(std::sync::Arc::new(engine)));
+        });
+        let state = format!(
+            "[[space]]\nname='a'\nactive=0\n[[space.session]]\ncwd='{0}'\n[[space.session]]\ncwd='{0}'",
+            project.display()
+        );
+        let (view, cx, _) = open("iconos-auto", &state, cx);
+        // La 0 está abierta; la 1, restaurada y sin abrir.
+        for id in [0, 1] {
+            wait_until(cx, |cx| {
+                view.read_with(cx, |view, cx| {
+                    view.project_icon(id, cx) == Some("brand-rust")
+                })
+            });
+        }
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                auto_icons: false,
+                ..Default::default()
+            });
+        });
+        view.read_with(cx, |view, cx| assert_eq!(view.project_icon(0, cx), None));
     }
 }
