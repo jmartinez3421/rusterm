@@ -42,7 +42,7 @@ pub struct PtySession {
     sink: EventSink,
     size: WindowSize,
     /// Lo que necesita el hilo. Se consume al lanzar el shell, cuando ya se conoce el tamaño.
-    pending: Option<(Listener, std::sync::mpsc::Receiver<Msg>)>,
+    pending: Option<(tty::Options, Listener, std::sync::mpsc::Receiver<Msg>)>,
     title: Option<String>,
     _events: Task<()>,
 }
@@ -50,7 +50,7 @@ pub struct PtySession {
 impl EventEmitter<SessionEvent> for PtySession {}
 
 impl PtySession {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(options: tty::Options, cx: &mut Context<Self>) -> Self {
         let size = WindowSize {
             num_lines: 24,
             num_cols: 80,
@@ -80,7 +80,7 @@ impl PtySession {
             handle,
             sink,
             size,
-            pending: Some((listener, messages)),
+            pending: Some((options, listener, messages)),
             title: None,
             _events: task,
         }
@@ -97,8 +97,8 @@ impl PtySession {
         }
         self.size = size;
         self.term.lock().resize(GridSize(size));
-        if let Some((listener, messages)) = self.pending.take() {
-            pty_loop::spawn(shell_options(), size, self.term.clone(), listener, messages);
+        if let Some((options, listener, messages)) = self.pending.take() {
+            pty_loop::spawn(options, size, self.term.clone(), listener, messages);
         }
         self.handle.send(Msg::Resize(size));
     }
@@ -155,7 +155,8 @@ impl Drop for PtySession {
     }
 }
 
-fn shell_options() -> tty::Options {
+/// El shell de inicio de sesión del usuario.
+pub fn shell_options() -> tty::Options {
     let mut variables = HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),

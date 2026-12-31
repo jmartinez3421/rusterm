@@ -3,7 +3,7 @@
 Emulador de terminal nativo para macOS en Rust + GPUI. Prioridades, en orden: velocidad, minimalismo, cero configuración.
 Se construye por fases; no se empieza una sin cerrar la anterior.
 
-**Estado:** Fase 1 en diseño. Aún no hay código de aplicación. La arquitectura de abajo es el objetivo, no lo que existe.
+**Estado:** Fase 1 implementada, pendiente de cerrar. Falta probar a mano en un Mac el teclado físico (teclas muertas, `Option`, repetición), `htop` y el arrastre real para redimensionar. `sidebar/`, `autocomplete/`, `links/` y `config.rs` aún no existen.
 
 ## Versiones base (crates.io, comprobadas el 2026-12-31)
 
@@ -23,7 +23,11 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **`alacritty_terminal` descarta OSC 7 y OSC 133** (`vte::ansi` los registra como "unhandled"). Por eso el bucle de PTY es propio y no `alacritty_terminal::event_loop::EventLoop`: hay que cortar el flujo justo en la marca para leer la posición del cursor en ese instante.
 - **`libproc::pidcwd` no está implementado en macOS** (siempre devuelve `Err`). Usar `libc::proc_pidinfo` con `PROC_PIDVNODEPATHINFO`. No añadir `libproc`.
 - **`shape_line(.., force_width)`** asigna una celda por glifo: los caracteres anchos (CJK, emoji) van en su propio run de dos celdas. Además tolera hasta 1px de desviación.
-- **Compilar en macOS** necesita Xcode con el compilador `metal`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
+- **gpui deja activo el menú de acentos de macOS** al mantener una letra y no permite apagarlo desde `ElementInputHandler`. `TerminalView::on_key_down` envía él mismo las repeticiones.
+- **`Option` no es Meta**: en teclado español escribe `@ # [ ] { } |`. `input::key_bytes` devuelve `None` para todo lo que sea texto y lo entrega el IME.
+- **Una ventana tapada o en otro Space no se repinta.** Una captura en segundo plano puede ser antigua.
+- **Las consultas de los programas (OSC 11, DA1) se contestan en `Listener`**, no en la UI: las respuestas deben salir en el orden pedido.
+- **Compilar en macOS** necesita Xcode con el compilador `metal`. Desde Xcode 26 se instala aparte: `xcodebuild -downloadComponent MetalToolchain`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
 
 ## Arquitectura
 
@@ -60,6 +64,8 @@ Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Ter
 - No añadir una dependencia antes de la fase que la necesita.
 
 ## Verificación
+
+Los tests de `terminal_view.rs` abren una ventana de prueba de gpui con un programa real detrás: usarlos para teclado, ratón y portapapeles.
 
 Al cerrar cada fase: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo check`.
 

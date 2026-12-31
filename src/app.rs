@@ -7,7 +7,7 @@ use gpui::{
     WindowBounds, WindowOptions, actions, point, px, size,
 };
 
-use crate::terminal::terminal_view::TerminalView;
+use crate::terminal::{pty_session::shell_options, terminal_view::TerminalView};
 
 actions!(
     rust_term,
@@ -73,7 +73,7 @@ pub fn run() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            cx.new(|cx| TerminalView::new(window, cx))
+            cx.new(|cx| TerminalView::new(shell_options(), window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);

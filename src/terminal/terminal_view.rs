@@ -8,6 +8,7 @@ use alacritty_terminal::{
     index::{Column, Point as GridPoint, Side},
     selection::{Selection, SelectionType},
     term::{TermMode, viewport_to_point},
+    tty,
 };
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
@@ -94,8 +95,8 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let session = cx.new(PtySession::new);
+    pub fn new(options: tty::Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let session = cx.new(|cx| PtySession::new(options, cx));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let subscriptions = [
@@ -517,7 +518,9 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{point, size};
+    use std::time::{Duration, Instant};
+
+    use gpui::{KeyBinding, ScrollDelta, TestAppContext, VisualTestContext, point, size};
 
     use super::*;
 
@@ -549,5 +552,203 @@ mod tests {
         assert_eq!(at(31., 57.), (1, 2, Side::Right));
         assert_eq!(at(-100., -100.), (0, 0, Side::Left));
         assert_eq!(at(9999., 9999.), (23, 79, Side::Right));
+    }
+
+    /// Ventana de prueba con un programa real detrás.
+    fn open<'a>(
+        script: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("cmd-c", Copy, None),
+                KeyBinding::new("cmd-v", Paste, None),
+                KeyBinding::new("cmd-a", SelectAll, None),
+            ]);
+        });
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(
+                "/bin/sh".into(),
+                vec!["-c".into(), script.into()],
+            )),
+            ..Default::default()
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| TerminalView::new(options, window, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn screen(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let term = view.session.read(cx).term().lock();
+            let offset = term.grid().display_offset();
+            let last = GridPoint::new(term.screen_lines() - 1, term.last_column());
+            term.bounds_to_string(
+                viewport_to_point(offset, GridPoint::new(0, Column(0))),
+                viewport_to_point(offset, last),
+            )
+        })
+    }
+
+    #[track_caller]
+    fn wait_for(view: &Entity<TerminalView>, cx: &mut VisualTestContext, text: &str) {
+        let start = Instant::now();
+        loop {
+            let screen = screen(view, cx);
+            if screen.contains(text) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no aparece {text:?} en {screen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn cell_position(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        line: usize,
+        col: f32,
+    ) -> Point<Pixels> {
+        let layout = view.read_with(cx, |view, _| view.layout).unwrap();
+        layout.bounds.origin
+            + point(
+                layout.cell.width * col,
+                layout.cell.height * (line as f32 + 0.5),
+            )
+    }
+
+    fn drag(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        from: (usize, f32),
+        to: (usize, f32),
+    ) {
+        let start = cell_position(view, cx, from.0, from.1);
+        let end = cell_position(view, cx, to.0, to.1);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.update(|_, cx| cx.read_from_clipboard())
+            .and_then(|item| item.text())
+    }
+
+    #[gpui::test]
+    fn typing_reaches_the_program(cx: &mut TestAppContext) {
+        let (view, cx) = open("stty -echoctl; echo listo; cat -v", cx);
+        wait_for(&view, cx, "listo");
+        cx.simulate_input("ñu @#");
+        cx.simulate_keystrokes("enter");
+        wait_for(&view, cx, "ñu @#");
+        cx.simulate_keystrokes("alt-left f5 enter");
+        wait_for(&view, cx, "^[b^[[15~");
+    }
+
+    #[gpui::test]
+    fn dead_keys_show_while_composing_and_send_only_the_result(cx: &mut TestAppContext) {
+        let (view, cx) = open("echo listo; cat", cx);
+        wait_for(&view, cx, "listo");
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+            assert_eq!(view.marked_text_range(window, cx), Some(0..1));
+        });
+        cx.run_until_parked();
+        assert!(!screen(&view, cx).contains('´'));
+        view.update_in(cx, |view, window, cx| {
+            view.replace_text_in_range(None, "á", window, cx);
+            assert_eq!(view.marked_text_range(window, cx), None);
+        });
+        wait_for(&view, cx, "á");
+        assert!(!screen(&view, cx).contains('´'));
+    }
+
+    #[gpui::test]
+    fn dragging_selects_and_copies(cx: &mut TestAppContext) {
+        let (view, cx) = open("printf 'uno dos tres\\ncuatro'; cat", cx);
+        wait_for(&view, cx, "cuatro");
+        drag(&view, cx, (0, 4.1), (0, 6.9));
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("dos"));
+
+        drag(&view, cx, (0, 8.1), (1, 1.9));
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("tres\ncu"));
+
+        // Un clic quita la selección, y copiar sin selección no toca el portapapeles.
+        drag(&view, cx, (0, 0.2), (0, 0.2));
+        cx.simulate_keystrokes("cmd-c");
+        assert_eq!(clipboard(cx).as_deref(), Some("tres\ncu"));
+    }
+
+    #[gpui::test]
+    fn paste_and_osc52_use_the_clipboard(cx: &mut TestAppContext) {
+        // "hola" en base64.
+        let (view, cx) = open("printf '\\033]52;c;aG9sYQ==\\007listo\\n'; cat", cx);
+        wait_for(&view, cx, "listo");
+        assert_eq!(clipboard(cx).as_deref(), Some("hola"));
+        cx.simulate_keystrokes("cmd-v");
+        wait_for(&view, cx, "hola");
+    }
+
+    #[gpui::test]
+    fn wheel_moves_through_history_and_typing_returns(cx: &mut TestAppContext) {
+        let (view, cx) = open("seq -f 'linea%g.' 1 200; cat", cx);
+        wait_for(&view, cx, "linea200.");
+        let position = cell_position(&view, cx, 1, 1.);
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., 1000.)),
+            ..Default::default()
+        });
+        assert!(screen(&view, cx).contains("linea1."));
+        cx.simulate_input("x");
+        assert!(screen(&view, cx).contains("linea200."));
+    }
+
+    #[gpui::test]
+    fn mouse_mode_sends_clicks_to_the_program(cx: &mut TestAppContext) {
+        let (view, cx) = open(
+            "stty raw -echo; printf '\\033[?1000h\\033[?1006hlisto'; cat -v",
+            cx,
+        );
+        wait_for(&view, cx, "listo");
+        drag(&view, cx, (2, 3.5), (2, 3.5));
+        // `cat` acumula su salida: el cierre del modo raw no hace falta, basta con verlo llegar.
+        wait_for(&view, cx, "^[[<0;4;3M^[[<0;4;3m");
+    }
+
+    #[gpui::test]
+    fn resizing_the_window_resizes_the_program(cx: &mut TestAppContext) {
+        let (view, cx) = open(
+            "trap 'stty size' WINCH; echo listo; while :; do sleep 0.02; done",
+            cx,
+        );
+        wait_for(&view, cx, "listo");
+        cx.simulate_resize(size(px(500.), px(300.)));
+        cx.run_until_parked();
+        let layout = view.read_with(cx, |view, _| view.layout).unwrap();
+        wait_for(&view, cx, &format!("{} {}", layout.lines, layout.cols));
+        cx.simulate_resize(size(px(1.), px(1.)));
+        cx.run_until_parked();
+        let layout = view.read_with(cx, |view, _| view.layout).unwrap();
+        assert_eq!((layout.cols, layout.lines), (2, 1));
+    }
+
+    #[gpui::test]
+    fn leaving_the_shell_closes_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = open("exit 0", cx);
+        let start = Instant::now();
+        while !cx.cx.windows().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            cx.cx.run_until_parked();
+        }
     }
 }

@@ -19,6 +19,12 @@ pub struct RunStyle {
     pub strikeout: bool,
 }
 
+impl RunStyle {
+    fn decorated(self) -> bool {
+        self.underline || self.strikeout
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub col: usize,
@@ -141,9 +147,12 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
             strikeout: flags.contains(Flags::STRIKEOUT),
         };
         let blank = flags.contains(Flags::HIDDEN) || matches!(cell.c, ' ' | '\t');
-        if blank && !style.underline && !style.strikeout {
+        if blank && !style.decorated() {
             // Un hueco no se ve: alarga el tramo abierto y, si sobra al final, se recorta.
-            if let Some(run) = open_run(&mut row.runs, col) {
+            // Los tramos subrayados o tachados no: ahí el hueco sí se vería.
+            if let Some(run) = open_run(&mut row.runs, col)
+                && !run.style.decorated()
+            {
                 run.text.push(' ');
                 run.cells += 1;
             }
@@ -172,7 +181,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
     }
 
     for run in rows.iter_mut().flat_map(|row| &mut row.runs) {
-        if !run.style.underline && !run.style.strikeout {
+        if !run.style.decorated() {
             run.text.truncate(run.text.trim_end_matches(' ').len());
             if !run.isolated {
                 run.cells = run.text.chars().count();
@@ -240,6 +249,20 @@ mod tests {
             [(0, 2, "ab".into()), (2, 2, "cd".into())]
         );
         assert_eq!(runs(""), []);
+    }
+
+    #[test]
+    fn decorations_stop_where_the_program_stops_them() {
+        for code in [4, 9] {
+            assert_eq!(
+                runs(&format!("\x1b[{code}mab\x1b[0m cd")),
+                [(0, 2, "ab".into()), (3, 2, "cd".into())]
+            );
+            assert_eq!(
+                runs(&format!("\x1b[{code}ma b \x1b[0m")),
+                [(0, 4, "a b ".into())]
+            );
+        }
     }
 
     #[test]
