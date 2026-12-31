@@ -1,6 +1,6 @@
 # Fase 1: ventana, PTY y grilla
 
-**Estado: propuesto, pendiente de aprobación.** Arquitectura, trampas de API y reglas: ver `CLAUDE.md`.
+**Estado: aprobado el 2026-12-31.** Arquitectura, trampas de API y reglas: ver `CLAUDE.md`.
 
 ## Objetivo
 Una ventana macOS con traffic lights integrados y una sesión `zsh` real, usable a diario y muy rápida.
