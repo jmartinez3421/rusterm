@@ -1,12 +1,20 @@
 #!/bin/sh
-# Empaqueta Rusterm: deja Rusterm.app y Rusterm-<versión>.dmg en target/bundle/.
+# Empaqueta Rusterm: deja Rusterm.app y Rusterm.dmg en target/bundle/.
 # La firma es local (ad hoc): en otro Mac hay que abrirla la primera vez desde
 # Ajustes del Sistema > Privacidad y seguridad.
 set -eu
 cd "$(dirname "$0")/.."
 
-cargo build --release
-binary=target/release/rusterm
+# Sin esto, el binario llevaría dentro las rutas de quien lo compila, con su nombre de usuario.
+# Fuera de la carpeta personal, porque los shaders de Metal guardan la ruta donde se compilan.
+export CARGO_TARGET_DIR=/tmp/rusterm-dist
+RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$PWD=/rusterm" \
+  cargo build --release --locked
+binary=$CARGO_TARGET_DIR/release/rusterm
+if strings -a "$binary" | grep -qF "$HOME"; then
+  echo "error: el binario contiene rutas de $HOME" >&2
+  exit 1
+fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 minimum=$(vtool -show-build "$binary" | awk '$1 == "minos" { print $2; exit }')
 out=target/bundle
@@ -15,6 +23,7 @@ rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/rusterm"
 cp assets/app-icon/icon.icns "$app/Contents/Resources/icon.icns"
+python3 scripts/licenses.py > "$app/Contents/Resources/licencias.txt"
 
 # Los permisos los pide macOS en nombre de la app cuando los necesita algo que se ejecuta en ella.
 ask="Un programa que se ejecuta en Rusterm quiere usarlo."
@@ -57,5 +66,5 @@ trap 'rm -rf "$staging"' EXIT
 cp -R "$app" "$staging/"
 ln -s /Applications "$staging/Applications"
 hdiutil create -quiet -volname Rusterm -srcfolder "$staging" -format UDZO -ov \
-  "$out/Rusterm-$version.dmg"
+  "$out/Rusterm.dmg"
 ls -lh "$out"

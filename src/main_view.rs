@@ -229,9 +229,14 @@ impl MainView {
         if !Config::get(cx).auto_icons {
             return None;
         }
-        match self.terminals.get(&id) {
-            Some(terminal) => terminal.view.read(cx).project_icon(),
-            None => self.restored_icons.get(&id).copied(),
+        match self
+            .terminals
+            .get(&id)
+            .map(|terminal| terminal.view.read(cx))
+        {
+            // Recién abierta aún no se sabe dónde está: sigue valiendo el que tenía.
+            Some(view) if view.cwd(cx).is_some() => view.project_icon(),
+            _ => self.restored_icons.get(&id).copied(),
         }
     }
 
@@ -2146,6 +2151,12 @@ mod tests {
                 })
             });
         }
+        // Al abrirla conserva el icono mientras su shell arranca.
+        view.update_in(cx, |view, window, cx| {
+            view.activate_tab(1, window, cx);
+            assert_eq!(view.terminals[&1].view.read(cx).cwd(cx), None);
+            assert_eq!(view.project_icon(1, cx), Some("brand-rust"));
+        });
         cx.update(|_, cx| {
             cx.set_global(Config {
                 auto_icons: false,
