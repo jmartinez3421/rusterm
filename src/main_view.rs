@@ -1056,6 +1056,11 @@ mod tests {
     fn icons_are_picked_saved_and_removed(cx: &mut TestAppContext) {
         let (view, cx, path) = open("iconos", PINNED, cx);
         cx.simulate_keystrokes("cmd-1");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).text(cx).contains("listo")
+            })
+        });
         let icon = |view: &Entity<MainView>, cx: &mut VisualTestContext| {
             view.read_with(cx, |view, _| view.workspace.tab(0).unwrap().icon.clone())
         };
