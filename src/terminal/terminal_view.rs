@@ -1364,7 +1364,7 @@ mod tests {
         name: &str,
         cx: &'a mut TestAppContext,
     ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
-        let home = std::env::temp_dir().join(format!("rust-term-{}-{name}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("rusterm-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         let home = home.canonicalize().unwrap();
@@ -1563,7 +1563,7 @@ mod tests {
 
     #[gpui::test]
     fn cmd_click_opens_existing_files_in_the_editor(cx: &mut TestAppContext) {
-        let folder = std::env::temp_dir().join(format!("rust-term-{}-editor", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("rusterm-{}-editor", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let folder = folder.canonicalize().unwrap();

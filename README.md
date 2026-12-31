@@ -1,4 +1,4 @@
-# rust-term
+# Rusterm
 
 Terminal nativo para macOS, rápido y sin adornos. Rust, [GPUI](https://gpui.rs) y Metal.
 

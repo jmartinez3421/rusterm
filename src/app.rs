@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -23,7 +24,7 @@ use crate::{
 };
 
 actions!(
-    rust_term,
+    rusterm,
     [
         Quit,
         Minimize,
@@ -60,7 +61,7 @@ actions!(
 
 /// Activa la fila de la barra con ese índice, empezando en 0.
 #[derive(Clone, PartialEq, Action)]
-#[action(namespace = rust_term, no_json)]
+#[action(namespace = rusterm, no_json)]
 pub struct ActivateTab(pub usize);
 
 const FONTS: [&[u8]; 4] = [
@@ -81,7 +82,7 @@ pub fn run() {
                 log::error!("no se pudo cargar JetBrains Mono, se usará Menlo: {error:#}");
             }
 
-            cx.set_app_identity("dev.rustterm.app", "rust-term");
+            cx.set_app_identity("dev.rusterm.app", "Rusterm");
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -89,6 +90,7 @@ pub fn run() {
                 }
             })
             .detach();
+            migrate_config(&config_root());
             let loaded = Config::load(&config_directory().join("config.toml"));
             let mut problems: Vec<String> = Vec::new();
             let config = loaded.unwrap_or_else(|error| {
@@ -114,7 +116,7 @@ pub fn run() {
             cx.set_global(config);
 
             cx.set_menus([
-                Menu::new("rust-term").items([MenuItem::action("Salir de rust-term", Quit)]),
+                Menu::new("Rusterm").items([MenuItem::action("Salir de Rusterm", Quit)]),
                 Menu::new("Edición").items([
                     MenuItem::os_action("Copiar", Copy, OsAction::Copy),
                     MenuItem::os_action("Pegar", Paste, OsAction::Paste),
@@ -174,7 +176,7 @@ pub fn run() {
                 ))),
                 window_min_size: Some(size(px(320.), px(200.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("rust-term".into()),
+                    title: Some("Rusterm".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.), px(11.))),
                 }),
@@ -286,10 +288,26 @@ pub fn bind_keys(config: &Config, cx: &mut App) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `~/.config/rust-term`, para el estado y la configuración.
+/// `~/.config/rusterm`, para el estado y la configuración.
 fn config_directory() -> PathBuf {
+    config_root().join("rusterm")
+}
+
+fn config_root() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    home.unwrap_or_default().join(".config/rust-term")
+    home.unwrap_or_default().join(".config")
+}
+
+/// La app se llamó `rust-term`: traslada su carpeta para no perder Espacios ni configuración.
+/// Si ya hay una con el nombre nuevo, no toca nada.
+fn migrate_config(root: &Path) {
+    let (old, new) = (root.join("rust-term"), root.join("rusterm"));
+    if !old.is_dir() || new.exists() {
+        return;
+    }
+    if let Err(error) = fs::rename(&old, &new) {
+        log::error!("no se pudo trasladar {}: {error}", old.display());
+    }
 }
 
 #[cfg(test)]
@@ -328,5 +346,31 @@ mod tests {
             assert_eq!(keys(&TogglePin), ["\"d\""]);
         });
         cx.update(|cx| assert!(bind_keys(&Config::default(), cx).is_ok()));
+    }
+
+    #[test]
+    fn the_old_folder_moves_once_and_never_overwrites() {
+        let root = std::env::temp_dir().join(format!("rusterm-{}-traslado", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        migrate_config(&root);
+        assert!(!root.exists(), "sin carpeta antigua no se crea nada");
+
+        fs::create_dir_all(root.join("rust-term")).unwrap();
+        fs::write(root.join("rust-term/state.toml"), "a").unwrap();
+        migrate_config(&root);
+        assert_eq!(
+            fs::read_to_string(root.join("rusterm/state.toml")).unwrap(),
+            "a"
+        );
+        assert!(!root.join("rust-term").exists());
+
+        fs::create_dir_all(root.join("rust-term")).unwrap();
+        fs::write(root.join("rust-term/state.toml"), "b").unwrap();
+        migrate_config(&root);
+        assert_eq!(
+            fs::read_to_string(root.join("rusterm/state.toml")).unwrap(),
+            "a"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-# ~/.config/rust-term/config.toml
+# ~/.config/rusterm/config.toml
 # Todo es opcional: estos son los valores por defecto, salvo donde se indica.
 
 # Editor para Cmd+clic. Por defecto, el primero instalado de Zed, Cursor, VS Code o WebStorm.

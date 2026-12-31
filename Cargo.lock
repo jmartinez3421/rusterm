@@ -4764,25 +4764,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-term"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "async-channel",
- "env_logger",
- "gpui",
- "gpui_platform",
- "libc",
- "log",
- "polling",
- "regex",
- "serde",
- "serde_json",
- "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4807,6 +4788,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
 dependencies = [
  "semver",
+]
+
+[[package]]
+name = "rusterm"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "async-channel",
+ "env_logger",
+ "gpui",
+ "gpui_platform",
+ "libc",
+ "log",
+ "polling",
+ "regex",
+ "serde",
+ "serde_json",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

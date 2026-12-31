@@ -96,7 +96,7 @@ impl EventEmitter<SessionEvent> for PtySession {}
 impl PtySession {
     pub fn new(mut options: tty::Options, cx: &mut Context<Self>) -> Self {
         let key = random_key();
-        options.env.insert("RUST_TERM_KEY".to_owned(), key.clone());
+        options.env.insert("RUSTERM_KEY".to_owned(), key.clone());
         let size = WindowSize {
             num_lines: 24,
             num_cols: 80,
@@ -317,7 +317,7 @@ pub fn shell_options(cwd: Option<&Path>, integration: Option<&Path>) -> tty::Opt
     let mut variables = HashMap::from([
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),
-        ("TERM_PROGRAM".to_owned(), "rust-term".to_owned()),
+        ("TERM_PROGRAM".to_owned(), "rusterm".to_owned()),
         (
             "TERM_PROGRAM_VERSION".to_owned(),
             env!("CARGO_PKG_VERSION").to_owned(),
@@ -335,7 +335,7 @@ pub fn shell_options(cwd: Option<&Path>, integration: Option<&Path>) -> tty::Opt
         && zsh
     {
         if let Ok(original) = env::var("ZDOTDIR") {
-            variables.insert("RUST_TERM_ZDOTDIR".to_owned(), original);
+            variables.insert("RUSTERM_ZDOTDIR".to_owned(), original);
         }
         variables.insert("ZDOTDIR".to_owned(), folder.to_owned());
     }

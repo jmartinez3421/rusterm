@@ -1,4 +1,4 @@
-# rust-term
+# Rusterm
 
 Emulador de terminal nativo para macOS en Rust + GPUI. Prioridades, en orden: velocidad, minimalismo, cero configuración.
 Se construye por fases; no se empieza una sin cerrar la anterior.
@@ -59,7 +59,7 @@ src/
     process.rs       directorio del programa en primer plano
   sidebar/
     workspace.rs     modelo de Espacios, pines y sesiones (puro)
-    store.rs         ~/.config/rust-term/state.toml
+    store.rs         ~/.config/rusterm/state.toml
     sidebar_view.rs  pintado, clics y arrastre
     icon.rs          iconos incluidos (assets/icons) y emojis
     icon_picker.rs   selector de iconos
@@ -74,7 +74,7 @@ src/
     detect.rs        URLs y rutas (puro, regex)
     resolve.rs       de texto a archivo existente
     editor.rs        plantillas y lanzamiento del editor
-  config.rs          ~/.config/rust-term/config.toml, leído al arrancar
+  config.rs          ~/.config/rusterm/config.toml, leído al arrancar
 assets/shell/zshenv.zsh   integración de zsh: OSC 133 y OSC 6973 (línea en edición)
 assets/completions/       definiciones incluidas, mismo formato que las del usuario
 assets/app-icon/          icono de la app; tras tocar icon.svg, `scripts/app-icon.sh` rehace el .icns

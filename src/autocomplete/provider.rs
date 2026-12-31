@@ -123,7 +123,7 @@ pub mod tests {
         pub fn new(files: &[(&str, &str)]) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let name = format!(
-                "rust-term-project-{}-{}",
+                "rusterm-project-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             );

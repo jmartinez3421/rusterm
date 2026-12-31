@@ -292,8 +292,7 @@ mod tests {
     use super::{super::split::Edge, *};
 
     fn temporary(name: &str) -> PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("rust-term-{}-{name}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("rusterm-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         directory.join("state.toml")
     }

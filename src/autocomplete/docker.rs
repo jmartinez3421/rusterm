@@ -99,7 +99,7 @@ mod tests {
         assert!(
             scan.project
                 .iter()
-                .any(|known| known.starts_with("docker build -t rust-term-project"))
+                .any(|known| known.starts_with("docker build -t rusterm-project"))
         );
     }
 }

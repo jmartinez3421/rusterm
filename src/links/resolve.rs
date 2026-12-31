@@ -41,7 +41,7 @@ mod tests {
 
     #[test]
     fn looks_up_to_the_repository_root() {
-        let root = std::env::temp_dir().join(format!("rust-term-{}-resolver", std::process::id()));
+        let root = std::env::temp_dir().join(format!("rusterm-{}-resolver", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for path in ["fuera.rs", "repo/src/a.rs", "repo/crates/x/b.rs"] {
             let path = root.join(path);

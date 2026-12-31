@@ -483,7 +483,7 @@ impl MainView {
         }
         let message = match closing {
             Closing::Tab(id) => format!("¿Cerrar «{}»?", self.label(id, cx)),
-            Closing::Window | Closing::App => "¿Cerrar rust-term?".to_owned(),
+            Closing::Window | Closing::App => "¿Cerrar Rusterm?".to_owned(),
         };
         let detail = match &running[..] {
             [one] => format!("Se detendrá {one}."),
@@ -1178,8 +1178,7 @@ mod tests {
     use crate::app::bind_keys;
 
     fn state_path(name: &str) -> PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("rust-term-{}-{name}", std::process::id()));
+        let directory = std::env::temp_dir().join(format!("rusterm-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         directory.join("state.toml")
     }
