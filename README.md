@@ -12,7 +12,7 @@ Rápido, nativo y sin nada que configurar.
 
 Gratis y de código abierto · 5 MB · Apple Silicon
 
-[Funciones](#funciones) · [Instalación](#instalación) · [Atajos](#atajos) · [Configuración](#configuración) · [Tecnología](#tecnología)
+[Funciones](#funciones) · [Instalación](#instalación) · [Atajos](#atajos) · [Configuración](#configuración) · [Novedades](#novedades) · [Tecnología](#tecnología)
 
 </div>
 
@@ -61,6 +61,7 @@ Separa trabajo, casa y experimentos en Espacios, y cambia entre ellos deslizando
 
 ### Y además
 
+- **Siempre sabes qué ejecutaste.** Cada orden se distingue de su salida y se queda fija arriba mientras la recorres.
 - **Sabe cuándo ha terminado.** Un anillo indica que una orden sigue en marcha; un punto verde o rojo, cómo acabó. Si tarda y estás en otra app, te avisa con una notificación.
 - **Todo sigue donde lo dejaste.** Espacios, terminales, nombres, carpetas y divisiones vuelven al abrirla.
 - **No cierra por accidente.** Pregunta antes de detener algo que está en marcha.
@@ -98,7 +99,7 @@ Las sugerencias, el estado y los saltos entre órdenes funcionan con `zsh`, el s
 |---|---|
 | `→` / `Opt+→` / `Esc` | Aceptar la sugerencia / solo una palabra / descartarla |
 | `Cmd+F`, `Cmd+G` / `Cmd+Mayús+G` | Buscar; coincidencia anterior / siguiente |
-| `Cmd+↑/↓` | Orden anterior / siguiente |
+| `Cmd+↑/↓` o las flechas de arriba a la derecha | Orden anterior / siguiente |
 | `Cmd+Mayús+C` | Copiar la salida de una orden |
 | `Cmd+clic` | Abrir una ruta o una dirección web |
 | `Cmd +` / `Cmd -` / `Cmd 0` | Tamaño de letra |
@@ -118,6 +119,23 @@ opacity = 0.9
 ```
 
 [Todas las opciones](docs/config.example.toml)
+
+## Novedades
+
+### 0.2.0 · 31 de diciembre de 2026
+
+- **Cada orden se distingue de su salida**, con una franja de fondo y una línea que la separa de la anterior.
+- **La orden se queda fija arriba** mientras subes por su salida. Un clic en ella lleva a su principio.
+- **Botones para moverte:** flechas para ir de una orden a otra y otro para volver al final.
+- `Cmd+↑/↓` parte de lo que estás viendo si has subido a mano.
+- **Rusterm puede ser tu terminal predeterminada:** abre ejecutables, archivos `.command` y carpetas desde Finder.
+- Corregido: tras `Ctrl+L`, `Cmd+↑` se saltaba la orden siguiente.
+
+Al actualizar se conservan tus Espacios, terminales fijadas y configuración: están en `~/.config/rusterm`, fuera de la app.
+
+### 0.1.0 · 31 de diciembre de 2026
+
+- Primera versión pública.
 
 ## Tecnología
 
