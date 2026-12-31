@@ -1,6 +1,6 @@
 mod commands;
 mod input;
-mod osc;
+pub mod osc;
 pub mod process;
 mod pty_loop;
 pub mod pty_session;

@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use async_channel::Receiver;
 use gpui::{
     Action, App, AppContext, AsyncApp, Bounds, KeyBinding, Menu, MenuItem, OsAction, TaskExt,
     TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
@@ -19,6 +20,7 @@ use crate::{
     autocomplete::{Autocomplete, Engine},
     config::{self, Config},
     main_view::MainView,
+    opening::Opening,
     sidebar::{icon::Assets, store::Store},
     terminal::pty_session::{install_integration, launch_directory, shell_options},
     theme,
@@ -78,68 +80,100 @@ const FONTS: [&[u8]; 4] = [
 ];
 
 pub fn run() {
-    gpui_platform::application()
-        .with_assets(Assets)
-        .run(|cx: &mut App| {
-            if let Err(error) = cx
-                .text_system()
-                .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
-            {
-                log::error!("no se pudo cargar JetBrains Mono, se usará Menlo: {error:#}");
+    let application = gpui_platform::application().with_assets(Assets);
+    // Al arrancar por un doble clic, la petición llega antes de que haya ventana.
+    let (request, requests) = async_channel::unbounded();
+    application.on_open_urls(move |urls| {
+        // Falla solo si la app se está cerrando.
+        let _ = request.try_send(urls);
+    });
+    application.run(|cx: &mut App| {
+        if let Err(error) = cx
+            .text_system()
+            .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
+        {
+            log::error!("no se pudo cargar JetBrains Mono, se usará Menlo: {error:#}");
+        }
+
+        cx.set_app_identity("dev.rusterm.app", "Rusterm");
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
             }
+        })
+        .detach();
+        migrate_config(&config_root());
+        let config_path = config_directory().join("config.toml");
+        let problems = apply_config(Config::load(&config_path), cx);
+        let integration = install_integration(config_directory().join("shell"));
 
-            cx.set_app_identity("dev.rusterm.app", "Rusterm");
-            cx.on_action(|_: &Quit, cx| cx.quit());
-            cx.on_action(|_: &Hide, cx| cx.hide());
-            cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
+        cx.set_global(Autocomplete(Arc::new(Engine::new(
+            config_directory().join("completions"),
+        ))));
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(960.), px(600.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(320.), px(200.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Rusterm".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(11.))),
+            }),
+            window_background: window_background(cx),
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
+                let launch = launch_directory();
+                let shell = Rc::new(move |cwd: Option<&Path>, cx: &App| {
+                    let enabled = Config::get(cx).shell.integration;
+                    let integration = integration.as_deref().filter(|_| enabled);
+                    shell_options(cwd.or(launch.as_deref()), integration)
+                });
+                let mut view = MainView::new(workspace, store, shell, window, cx);
+                view.show_problems(&problems, cx);
+                view
             })
-            .detach();
-            migrate_config(&config_root());
-            let config_path = config_directory().join("config.toml");
-            let problems = apply_config(Config::load(&config_path), cx);
-            let integration = install_integration(config_directory().join("shell"));
-
-            cx.set_global(Autocomplete(Arc::new(Engine::new(
-                config_directory().join("completions"),
-            ))));
-
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(960.), px(600.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(320.), px(200.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Rusterm".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(12.), px(11.))),
-                }),
-                window_background: window_background(cx),
-                ..Default::default()
-            };
-            let opening = cx.open_window(options, move |window, cx| {
-                cx.new(|cx| {
-                    let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
-                    let launch = launch_directory();
-                    let shell = Rc::new(move |cwd: Option<&Path>, cx: &App| {
-                        let enabled = Config::get(cx).shell.integration;
-                        let integration = integration.as_deref().filter(|_| enabled);
-                        shell_options(cwd.or(launch.as_deref()), integration)
-                    });
-                    let mut view = MainView::new(workspace, store, shell, window, cx);
-                    view.show_problems(&problems, cx);
-                    view
-                })
-            });
-            cx.spawn(async move |cx| follow_config(config_path, opening.await?, cx).await)
-                .detach_and_log_err(cx);
-            cx.activate(true);
         });
+        cx.spawn(async move |cx| {
+            let window = opening.await?;
+            let requested = cx.spawn(async move |cx| follow_requests(requests, window, cx).await);
+            cx.update(|cx| requested.detach_and_log_err(cx));
+            follow_config(config_path, window, cx).await
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+/// Abre una terminal por cada cosa que pida el sistema.
+async fn follow_requests(
+    requests: Receiver<Vec<String>>,
+    window: WindowHandle<MainView>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<()> {
+    while let Ok(urls) = requests.recv().await {
+        let openings = cx.background_spawn(async move {
+            let openings = urls.iter().filter_map(|url| Opening::from_url(url));
+            openings.collect::<Vec<_>>()
+        });
+        let openings = openings.await;
+        window.update(cx, |main, window, cx| {
+            for opening in openings {
+                main.open_requested(opening, window, cx);
+            }
+            window.activate_window();
+        })?;
+    }
+    Ok(())
 }
 
 /// Pone en marcha una configuración. Si no se puede leer, sigue la que hubiera. Devuelve lo que

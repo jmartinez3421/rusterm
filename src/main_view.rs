@@ -26,6 +26,7 @@ use crate::{
     },
     autocomplete::Autocomplete,
     config::{Config, Zoom},
+    opening::Opening,
     panes::edge_at,
     sidebar::{
         SIDEBAR_WIDTH, icon,
@@ -507,6 +508,19 @@ impl MainView {
             .active_terminal()
             .and_then(|view| view.read(cx).cwd(cx));
         self.change_workspace(window, cx, |workspace| workspace.open(cwd));
+    }
+
+    /// Abre en el Espacio actual lo que ha pedido el sistema.
+    pub fn open_requested(
+        &mut self,
+        opening: Opening,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_workspace(window, cx, |workspace| workspace.open(opening.cwd));
+        if let (Some(command), Some(view)) = (opening.command, self.active_terminal()) {
+            view.read(cx).run(&command, cx);
+        }
     }
 
     pub fn activate_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1394,6 +1408,37 @@ mod tests {
             cx.cx.windows().is_empty(),
             "sin terminales se cierra la ventana"
         );
+    }
+
+    #[gpui::test]
+    fn what_the_system_asks_for_opens_in_a_new_session(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("sistema", PINNED, cx);
+        let request = |cwd: Option<&str>, command: Option<&str>, cx: &mut VisualTestContext| {
+            let opening = Opening {
+                cwd: cwd.map(PathBuf::from),
+                command: command.map(str::to_owned),
+            };
+            view.update_in(cx, |view, window, cx| {
+                view.open_requested(opening, window, cx)
+            });
+        };
+        request(Some("/usr/lib"), None, cx);
+        assert_eq!(rows(&view, cx), (vec![0, 1], vec![2, 3]));
+        view.read_with(cx, |view, _| {
+            let tab = view.workspace.tab(3).unwrap();
+            assert_eq!(tab.cwd.as_deref(), Some(Path::new("/usr/lib")));
+        });
+        request(None, Some("/bin/algo"), cx);
+        assert_eq!(active(&view, cx), Some(4));
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&4]
+                    .view
+                    .read(cx)
+                    .text(cx)
+                    .contains("/bin/algo")
+            })
+        });
     }
 
     #[gpui::test]

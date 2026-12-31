@@ -100,10 +100,7 @@ impl OscScanner {
 
 fn parse(payload: &[u8]) -> Option<OscMark> {
     if let Some(uri) = payload.strip_prefix(b"7;file://") {
-        let path = &uri[uri.iter().position(|byte| *byte == b'/')?..];
-        return Some(OscMark::Cwd(
-            OsString::from_vec(percent_decode(path)).into(),
-        ));
+        return file_path(uri).map(OscMark::Cwd);
     }
     if let Some(line) = payload.strip_prefix(b"6973;") {
         let mut parts = std::str::from_utf8(line).ok()?.splitn(3, ';');
@@ -125,6 +122,12 @@ fn parse(payload: &[u8]) -> Option<OscMark> {
         }
         _ => None,
     }
+}
+
+/// Ruta de una URL `file://`, sin ese prefijo. El nombre del equipo se ignora.
+pub fn file_path(uri: &[u8]) -> Option<PathBuf> {
+    let path = &uri[uri.iter().position(|byte| *byte == b'/')?..];
+    Some(OsString::from_vec(percent_decode(path)).into())
 }
 
 fn percent_decode(bytes: &[u8]) -> Vec<u8> {

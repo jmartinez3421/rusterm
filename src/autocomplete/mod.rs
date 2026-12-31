@@ -22,6 +22,7 @@ use gpui::Global;
 
 use history::History;
 use provider::{ContextProvider, Scan};
+pub use provider::{is_printable, quote};
 
 const MAX_CACHED_DIRECTORIES: usize = 64;
 
