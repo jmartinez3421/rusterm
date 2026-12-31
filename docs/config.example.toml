@@ -6,6 +6,8 @@
 # editor = "webstorm --line {line} {file}"
 # editor = "$EDITOR +{line} {file}"   # en una terminal nueva
 
+confirm_close = true   # preguntar antes de cerrar algo que está en marcha
+
 [font]
 family = "JetBrains Mono"
 size = 13.0
@@ -20,6 +22,10 @@ integration = true   # sugerencias en zsh
 [keys]
 new_terminal = "cmd-t"
 close_terminal = "cmd-w"
+rename_terminal = "cmd-r"
+find = "cmd-f"
+find_older = "cmd-g"
+find_newer = "cmd-shift-g"
 toggle_pin = "cmd-d"
 toggle_sidebar = "cmd-s"
 next_space = "cmd-alt-right"

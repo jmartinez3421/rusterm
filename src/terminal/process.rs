@@ -18,15 +18,42 @@ pub fn spawn_alone<T>(spawn: impl FnOnce() -> T) -> T {
     spawn()
 }
 
-/// Consulta el grupo en primer plano del PTY y el directorio de su líder. Son dos llamadas
-/// al sistema sin disco. `None` si el proceso no es del usuario (`login`, `sudo`) o ha terminado.
-pub fn foreground_cwd(pty: &File) -> Option<PathBuf> {
+/// Programas que esperan órdenes: tenerlos en primer plano no es tener algo en marcha.
+const SHELLS: [&str; 11] = [
+    "zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "login", "xonsh",
+];
+
+/// Líder del grupo en primer plano del PTY.
+fn foreground(pty: &File) -> Option<libc::pid_t> {
     // SAFETY: `pty` mantiene abierto el descriptor durante la llamada.
     let pid = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
-    if pid <= 0 {
-        return None;
-    }
-    cwd(pid)
+    (pid > 0).then_some(pid)
+}
+
+/// Directorio del programa en primer plano. Son dos llamadas al sistema sin disco. `None` si el
+/// proceso no es del usuario (`login`, `sudo`) o ha terminado.
+pub fn foreground_cwd(pty: &File) -> Option<PathBuf> {
+    cwd(foreground(pty)?)
+}
+
+/// Nombre del programa en primer plano, si no es un shell.
+pub fn foreground_program(pty: &File) -> Option<String> {
+    name(foreground(pty)?).filter(|name| !SHELLS.contains(&name.as_str()))
+}
+
+#[cfg(target_os = "macos")]
+fn name(pid: libc::pid_t) -> Option<String> {
+    let mut buffer = [0u8; 64];
+    // SAFETY: el búfer mide lo que se indica y vive hasta el final de la llamada.
+    let length = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let name = buffer.get(..usize::try_from(length).ok()?)?;
+    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn name(pid: libc::pid_t) -> Option<String> {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(name.trim_end().to_owned())
 }
 
 #[cfg(target_os = "macos")]

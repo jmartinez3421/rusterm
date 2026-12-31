@@ -6,27 +6,27 @@ use alacritty_terminal::tty;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
-    PromptLevel, Render, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, Task,
-    Window, canvas, div, px,
+    PromptButton, PromptLevel, Render, ScrollDelta, ScrollEvent, SharedString, Styled,
+    Subscription, Task, Window, canvas, div, px,
 };
 
 use crate::{
     app::{
         ActivateTab, AddSpace, ChangeSpaceIcon, ChangeTerminalIcon, CloseTerminal, Minimize,
-        NewTerminal, NextSpace, PreviousSpace, RecolorSpace, RemoveSpace, RenameSpace,
-        RenameTerminal, TogglePin, ToggleSidebar,
+        NewTerminal, NextSpace, PreviousSpace, Quit, RecolorSpace, RemoveSpace, RenameSpace,
+        RenameTerminal, TogglePin, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
     },
-    config::Config,
+    config::{Config, Zoom},
     sidebar::{
         SIDEBAR_WIDTH,
         icon_picker::{IconPicker, PickerEvent},
-        name_editor::{NameEditor, NameEvent},
         space_mark,
         store::Store,
         swipe::{Step, Swipe, THRESHOLD},
         workspace::{Section, TabId, Workspace},
     },
-    terminal::terminal_view::{TerminalEvent, TerminalView},
+    terminal::terminal_view::{TerminalEvent, TerminalView, folder_name},
+    text_field::{FieldEvent, TextField},
     theme,
 };
 
@@ -67,7 +67,7 @@ struct Picking {
 
 struct Editing {
     target: EditTarget,
-    editor: Entity<NameEditor>,
+    editor: Entity<TextField>,
     _events: Subscription,
 }
 
@@ -85,6 +85,16 @@ pub struct MainView {
     slide: Option<(Step, usize)>,
     overlay: Overlay,
     overlay_timer: Option<Task<()>>,
+    /// Hay un aviso de cierre esperando respuesta.
+    confirming: bool,
+}
+
+/// Lo que se quiere cerrar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closing {
+    Tab(TabId),
+    Window,
+    App,
 }
 
 impl MainView {
@@ -107,8 +117,20 @@ impl MainView {
             slide: None,
             overlay: Overlay::Hidden,
             overlay_timer: None,
+            confirming: false,
         };
-        view.new_terminal(window, cx);
+        cx.set_global(Zoom(view.workspace.zoom));
+        // Lo que estaba a la vista al cerrar vuelve a estarlo.
+        if view.workspace.space().active().is_some() {
+            view.sync(window, cx);
+        } else {
+            view.new_terminal(window, cx);
+        }
+        let main = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            main.update(cx, |view, cx| view.may_close(window, cx))
+                .unwrap_or(true)
+        });
         view
     }
 
@@ -132,6 +154,7 @@ impl MainView {
         self.terminals
             .get(&id)
             .and_then(|terminal| terminal.view.read(cx).label(cx))
+            .or_else(|| tab.cwd.as_deref().map(folder_name))
             .unwrap_or_else(|| "Terminal".to_owned())
             .into()
     }
@@ -152,6 +175,8 @@ impl MainView {
         if let Some(id) = self.workspace.space().active()
             && !self.terminals.contains_key(&id)
         {
+            // Una fila restaurada está activa sin haberse encendido aún.
+            self.workspace.activate(id);
             self.start(id, window, cx);
         }
         if self.editing.is_none() && self.picking.is_none() {
@@ -191,6 +216,10 @@ impl MainView {
                 }
                 TerminalEvent::Exited => main.close_tab(id, window, cx),
                 TerminalEvent::LabelChanged => {
+                    if let Some(cwd) = main.terminals[&id].view.read(cx).cwd(cx) {
+                        main.workspace.set_session_cwd(id, cwd);
+                        main.store.save(&main.workspace);
+                    }
                     main.update_title(window, cx);
                     cx.notify();
                 }
@@ -233,9 +262,108 @@ impl MainView {
         self.editing.take_if(|editing| editing.target == target);
         self.picking.take_if(|picking| picking.target == target);
         self.change_workspace(window, cx, |workspace| workspace.close(id));
-        if !self.workspace.any_live() {
+        if !self.workspace.has_open() {
+            self.store.flush();
             window.remove_window();
         }
+    }
+
+    /// Cierra, preguntando antes si se interrumpiría algo.
+    pub fn request_close_tab(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_close(Closing::Tab(id), window, cx);
+    }
+
+    fn request_close(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self.running(closing, cx);
+        if running.is_empty() {
+            return self.finish_closing(closing, window, cx);
+        }
+        if self.confirming {
+            return;
+        }
+        let message = match closing {
+            Closing::Tab(id) => format!("¿Cerrar «{}»?", self.label(id, cx)),
+            Closing::Window | Closing::App => "¿Cerrar rust-term?".to_owned(),
+        };
+        let detail = match &running[..] {
+            [one] => format!("Se detendrá {one}."),
+            many => format!("Se detendrán {}:\n{}", many.len(), many.join("\n")),
+        };
+        self.confirming = true;
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &message,
+            Some(&detail),
+            &[PromptButton::ok("Cerrar"), PromptButton::cancel("Cancelar")],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let accepted = answer.await == Ok(0);
+            // Falla solo si la ventana ya no existe.
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.confirming = false;
+                if accepted {
+                    view.finish_closing(closing, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Programas en marcha en lo que se quiere cerrar, con la terminal en la que están.
+    fn running(&self, closing: Closing, cx: &App) -> Vec<String> {
+        if !Config::get(cx).confirm_close {
+            return Vec::new();
+        }
+        let affected = |id: &TabId| match closing {
+            Closing::Tab(closing) => *id == closing,
+            Closing::Window | Closing::App => true,
+        };
+        let mut running: Vec<(TabId, String)> = self
+            .terminals
+            .iter()
+            .filter(|(id, _)| affected(id))
+            .filter_map(|(id, terminal)| Some((*id, terminal.view.read(cx).running(cx)?)))
+            .collect();
+        running.sort();
+        running
+            .into_iter()
+            .map(|(id, program)| format!("{program} en «{}»", self.label(id, cx)))
+            .collect()
+    }
+
+    fn finish_closing(&mut self, closing: Closing, window: &mut Window, cx: &mut Context<Self>) {
+        match closing {
+            Closing::Tab(id) => self.close_tab(id, window, cx),
+            Closing::Window => {
+                self.store.flush();
+                window.remove_window();
+            }
+            Closing::App => {
+                self.store.flush();
+                cx.quit();
+            }
+        }
+    }
+
+    /// Respuesta al botón rojo: si hay que preguntar, la ventana se cierra después.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.running(Closing::Window, cx).is_empty() {
+            self.store.flush();
+            return true;
+        }
+        self.request_close(Closing::Window, window, cx);
+        false
+    }
+
+    /// Cambia el tamaño de letra de toda la app. `None` vuelve al configurado.
+    fn zoom(&mut self, step: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        let zoom = step.map_or(0., |step| self.workspace.zoom + step);
+        let zoom = Config::get(cx).clamp_zoom(zoom);
+        cx.set_global(Zoom(zoom));
+        self.change_workspace(window, cx, |workspace| workspace.zoom = zoom);
+        // Las terminales no se repintan solas: no ha cambiado su contenido.
+        window.refresh();
     }
 
     pub fn toggle_pin(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -277,12 +405,13 @@ impl MainView {
             EditTarget::Space => self.workspace.space().name.clone(),
             EditTarget::Tab(id) => self.label(id, cx).to_string(),
         };
-        let editor = cx.new(|cx| NameEditor::new(text, window, cx));
+        let editor = cx.new(|cx| TextField::new(text, window, cx));
         let events = cx.subscribe_in(&editor, window, |view, _, event, window, cx| {
-            if let NameEvent::Commit = event {
-                view.commit_name(cx);
+            match event {
+                FieldEvent::Changed => return,
+                FieldEvent::Submit { .. } | FieldEvent::Blur => view.commit_name(cx),
+                FieldEvent::Cancel => view.editing = None,
             }
-            view.editing = None;
             view.sync(window, cx);
         });
         self.picking = None;
@@ -409,7 +538,7 @@ impl MainView {
         cx.notify();
     }
 
-    pub fn editor_for(&self, target: EditTarget) -> Option<Entity<NameEditor>> {
+    pub fn editor_for(&self, target: EditTarget) -> Option<Entity<TextField>> {
         let editing = self.editing.as_ref()?;
         (editing.target == target).then(|| editing.editor.clone())
     }
@@ -589,9 +718,17 @@ impl Render for MainView {
             }))
             .on_action(cx.listener(|view, _: &CloseTerminal, window, cx| {
                 if let Some(id) = view.workspace.space().active() {
-                    view.close_tab(id, window, cx);
+                    view.request_close_tab(id, window, cx);
                 }
             }))
+            .on_action(cx.listener(|view, _: &Quit, window, cx| {
+                view.request_close(Closing::App, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ZoomIn, window, cx| view.zoom(Some(1.), window, cx)))
+            .on_action(cx.listener(|view, _: &ZoomOut, window, cx| {
+                view.zoom(Some(-1.), window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ZoomReset, window, cx| view.zoom(None, window, cx)))
             .on_action(cx.listener(|view, _: &TogglePin, window, cx| {
                 if let Some(id) = view.workspace.space().active() {
                     view.toggle_pin(id, window, cx);
@@ -692,21 +829,31 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, state).unwrap();
         }
-        let shell: ShellFactory = Rc::new(|cwd| tty::Options {
+        let (view, cx) = window(&path, "echo listo; cat", cx);
+        (view, cx, path)
+    }
+
+    /// Ventana sobre un estado que ya existe, con `script` en cada terminal.
+    fn window<'a>(
+        path: &Path,
+        script: &'static str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<MainView>, &'a mut VisualTestContext) {
+        let shell: ShellFactory = Rc::new(move |cwd| tty::Options {
             shell: Some(tty::Shell::new(
                 "/bin/sh".into(),
-                vec!["-c".into(), "echo listo; cat".into()],
+                vec!["-c".into(), script.into()],
             )),
             working_directory: cwd.map(Path::to_owned),
             ..Default::default()
         });
-        let state = path.clone();
+        let state = path.to_owned();
         let (view, cx) = cx.add_window_view(|window, cx| {
             let (workspace, store) = Store::open(state, cx);
             MainView::new(workspace, store, shell, window, cx)
         });
         cx.run_until_parked();
-        (view, cx, path)
+        (view, cx)
     }
 
     /// Espera a algo que depende de un proceso real, haciendo avanzar los temporizadores.
@@ -1113,5 +1260,115 @@ mod tests {
         cx.simulate_keystrokes("cmd-t");
         view.update_in(cx, |view, window, cx| view.close_tab(0, window, cx));
         view.read_with(cx, |view, _| assert!(view.editing.is_none()));
+    }
+
+    #[gpui::test]
+    fn everything_comes_back_after_quitting(cx: &mut TestAppContext) {
+        let (view, first, path) = open("restaurar", PINNED, cx);
+        first.simulate_keystrokes("cmd-1");
+        wait_until(first, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).cwd(cx).is_some()
+            })
+        });
+        // Sesión nueva en /usr/lib, con nombre; se queda activa la otra.
+        first.simulate_keystrokes("cmd-t cmd-r");
+        first.simulate_input("pruebas");
+        first.simulate_keystrokes("enter");
+        wait_until(first, |cx| {
+            view.read_with(cx, |view, _| {
+                view.workspace.tab(3).unwrap().cwd == Some("/usr/lib".into())
+            })
+        });
+        first.simulate_keystrokes("cmd-3 cmd-+ cmd-+");
+        let before = view.read_with(first, |view, _| {
+            view.store.flush();
+            view.workspace.clone()
+        });
+
+        let (view, cx) = window(&path, "echo listo; cat", cx);
+        view.read_with(cx, |view, cx| {
+            let space = view.workspace.space();
+            assert_eq!(space.pins.len(), 2);
+            assert_eq!(space.sessions.len(), 2);
+            assert_eq!(space.active(), Some(space.sessions[0].id));
+            assert_eq!(view.workspace.zoom, before.zoom);
+            assert_eq!(Config::font_size(cx), 15.);
+            assert_eq!(view.label(space.sessions[1].id, cx), "pruebas");
+            assert_eq!(space.sessions[1].cwd, Some("/usr/lib".into()));
+            // Solo arranca lo que se ve.
+            assert_eq!(view.terminals.len(), 1);
+        });
+        cx.simulate_keystrokes("cmd-4");
+        view.read_with(cx, |view, _| assert_eq!(view.terminals.len(), 2));
+    }
+
+    #[gpui::test]
+    fn closing_something_running_asks_first(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        cx.update(|cx| bind_keys(&Config::default(), cx).unwrap());
+        // Con `exec` el programa en primer plano es `cat`, no un shell.
+        let (view, cx) = window(&state_path("aviso"), "echo listo; exec cat", cx);
+        cx.simulate_keystrokes("cmd-t");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| view.running(Closing::App, cx).len() == 2)
+        });
+
+        cx.simulate_keystrokes("cmd-w");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancelar");
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx).1, [0, 1]);
+        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_prompt_answer("Cerrar");
+        cx.run_until_parked();
+        assert_eq!(rows(&view, cx).1, [0]);
+
+        // El botón rojo y Cmd+Q también preguntan, una sola vez.
+        assert!(!cx.simulate_close());
+        assert!(cx.has_pending_prompt());
+        cx.simulate_keystrokes("cmd-q");
+        cx.simulate_prompt_answer("Cancelar");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+
+        cx.update(|_, cx| {
+            cx.set_global(Config {
+                confirm_close: false,
+                ..Default::default()
+            });
+        });
+        assert!(cx.simulate_close());
+    }
+
+    #[gpui::test]
+    fn an_idle_shell_closes_without_asking(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("sin-aviso", "", cx);
+        cx.simulate_keystrokes("cmd-t");
+        wait_until(cx, |cx| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&1].view.read(cx).text(cx).contains("listo")
+            })
+        });
+        cx.simulate_keystrokes("cmd-w");
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(rows(&view, cx).1, [0]);
+    }
+
+    #[gpui::test]
+    fn zoom_changes_the_grid_and_has_limits(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("zoom", "", cx);
+        let size = |cx: &mut VisualTestContext| cx.update(|_, cx| Config::font_size(cx));
+        cx.simulate_keystrokes("cmd-+ cmd-= cmd--");
+        assert_eq!(size(cx), 14.);
+        for _ in 0..80 {
+            cx.simulate_keystrokes("cmd--");
+        }
+        assert_eq!(size(cx), 6.);
+        cx.simulate_keystrokes("cmd-+");
+        assert_eq!(size(cx), 7., "en el límite no se acumula");
+        cx.simulate_keystrokes("cmd-0");
+        assert_eq!(size(cx), 13.);
+        view.read_with(cx, |view, _| assert_eq!(view.workspace.zoom, 0.));
     }
 }

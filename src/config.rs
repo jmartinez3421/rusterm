@@ -1,6 +1,6 @@
 //! `config.toml`. Todo tiene un valor por defecto.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, fs, io, ops::RangeInclusive, path::Path};
 
 use alacritty_terminal::vte::ansi::Rgb;
 use anyhow::{Context as _, ensure};
@@ -9,10 +9,12 @@ use serde::Deserialize;
 
 use crate::theme;
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub editor: Option<String>,
+    /// Preguntar antes de cerrar algo que está en marcha.
+    pub confirm_close: bool,
     pub font: Font,
     pub background: Background,
     pub shell: Shell,
@@ -20,7 +22,28 @@ pub struct Config {
     pub keys: BTreeMap<String, String>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            editor: None,
+            confirm_close: true,
+            font: Font::default(),
+            background: Background::default(),
+            shell: Shell::default(),
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
 impl Global for Config {}
+
+/// Puntos que se suman al tamaño de letra configurado.
+#[derive(Clone, Copy, Default)]
+pub struct Zoom(pub f32);
+
+impl Global for Zoom {}
+
+const FONT_SIZES: RangeInclusive<f32> = 6.0..=72.0;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -83,6 +106,20 @@ impl Config {
         cx.try_global::<Self>().cloned().unwrap_or_default()
     }
 
+    /// Tamaño de letra con el zoom aplicado.
+    pub fn font_size(cx: &App) -> f32 {
+        let zoom = cx.try_global::<Zoom>().copied().unwrap_or_default().0;
+        (Self::get(cx).font.size + zoom).clamp(*FONT_SIZES.start(), *FONT_SIZES.end())
+    }
+
+    /// Limita un zoom para que siempre tenga efecto visible.
+    pub fn clamp_zoom(&self, zoom: f32) -> f32 {
+        zoom.clamp(
+            FONT_SIZES.start() - self.font.size,
+            FONT_SIZES.end() - self.font.size,
+        )
+    }
+
     /// Lee el archivo. Si no existe no es un error: se usan los valores por defecto.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match fs::read_to_string(path) {
@@ -103,7 +140,7 @@ impl Config {
             "background.opacity debe estar entre 0 y 1"
         );
         ensure!(
-            (6.0..=72.0).contains(&config.font.size),
+            FONT_SIZES.contains(&config.font.size),
             "font.size debe estar entre 6 y 72"
         );
         Ok(config)

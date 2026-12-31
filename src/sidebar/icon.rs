@@ -5,9 +5,13 @@ use std::borrow::Cow;
 use gpui::{AssetSource, Hsla, IntoElement, ParentElement, Pixels, SharedString, Styled, div, svg};
 
 macro_rules! icons {
-    ($($name:literal),* $(,)?) => {
-        /// Iconos incluidos, de Lucide, en el orden en que se ofrecen.
-        pub const NAMES: &[&str] = &[$($name),*];
+    (offered: [$($offered:literal),* $(,)?], controls: [$($control:literal),* $(,)?] $(,)?) => {
+        /// Iconos que se pueden elegir, de Lucide, en el orden en que se ofrecen.
+        pub const NAMES: &[&str] = &[$($offered),*];
+
+        icons!(@files $($offered,)* $($control,)*);
+    };
+    (@files $($name:literal,)*) => {
 
         const FILES: &[(&str, &[u8])] = &[$((
             concat!("icons/", $name, ".svg"),
@@ -16,7 +20,7 @@ macro_rules! icons {
     };
 }
 
-icons![
+icons!(offered: [
     "terminal",
     "code",
     "braces",
@@ -66,7 +70,7 @@ icons![
     "monitor",
     "bot",
     "bell",
-];
+], controls: ["x", "chevron-up", "chevron-down", "square-arrow-out-up-right"]);
 
 /// Más largo que cualquier emoji compuesto (familias, banderas).
 const MAX_EMOJI_CHARS: usize = 12;
@@ -102,6 +106,15 @@ pub fn emoji(text: &str) -> Option<&str> {
     valid.then_some(text)
 }
 
+/// Pinta uno de los iconos propios de la interfaz.
+pub fn control(name: &str, size: Pixels, color: Hsla) -> impl IntoElement {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(size)
+        .flex_none()
+        .text_color(color)
+}
+
 /// Pinta un icono. `None` si no hay o si `state.toml` nombra uno que no existe.
 pub fn render(icon: Option<&str>, size: Pixels, color: Hsla) -> Option<gpui::AnyElement> {
     let icon = icon?;
@@ -127,7 +140,8 @@ mod tests {
 
     #[test]
     fn every_icon_can_be_loaded() {
-        for name in NAMES {
+        for (path, _) in FILES {
+            let name = path.trim_start_matches("icons/").trim_end_matches(".svg");
             let file = Assets.load(&format!("icons/{name}.svg")).unwrap().unwrap();
             assert!(file.starts_with(b"<svg"), "{name}");
         }

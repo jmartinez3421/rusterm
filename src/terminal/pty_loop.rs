@@ -86,6 +86,11 @@ impl PtyHandle {
     pub fn cwd(&self) -> Option<PathBuf> {
         process::foreground_cwd(&*self.pty.get()?.upgrade()?)
     }
+
+    /// Programa en primer plano, si no es un shell.
+    pub fn program(&self) -> Option<String> {
+        process::foreground_program(&*self.pty.get()?.upgrade()?)
+    }
 }
 
 /// Avisos hacia la interfaz, con los `Wakeup` agrupados.
@@ -595,6 +600,17 @@ mod tests {
         assert_eq!(fail(REDRIVE_OPEN, 2), (true, 3));
         assert_eq!(fail(REDRIVE_OPEN, 99), (false, OPEN_ATTEMPTS));
         assert_eq!(fail(libc::ENOENT, 2), (false, 1));
+    }
+
+    #[test]
+    fn only_programs_that_are_not_shells_count_as_running() {
+        let busy = Session::run("/bin/cat", &[]);
+        busy.wait_until("cat en marcha", |session| {
+            session.handle.program().as_deref() == Some("cat")
+        });
+        let idle = Session::shell("echo listo; read -r _");
+        idle.wait_until("shell", |session| session.text().contains("listo"));
+        assert_eq!(idle.handle.program(), None);
     }
 
     #[test]

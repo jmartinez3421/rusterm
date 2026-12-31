@@ -177,6 +177,12 @@ impl PtySession {
         self.cwd.as_deref()
     }
 
+    /// Lo que se interrumpiría al cerrar: el programa en primer plano o la orden en curso.
+    pub fn running(&self) -> Option<String> {
+        let command = || (self.line == Line::Running).then(|| "una orden".to_owned());
+        self.handle.program().or_else(command)
+    }
+
     pub fn refresh_cwd(&mut self, cx: &mut Context<Self>) {
         let cwd = self.handle.cwd();
         // Con `sudo` o al arrancar no se puede consultar: vale el anterior.

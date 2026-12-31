@@ -66,6 +66,8 @@ pub struct Snapshot {
     /// Celdas vacías desde el cursor hacia la derecha: el sitio que hay para una sugerencia.
     pub free_cells: usize,
     pub display_offset: usize,
+    /// Líneas que hay por encima de la pantalla.
+    pub history: usize,
 }
 
 /// Copia lo visible. Se llama con `Term` bloqueado, así que no hace nada más que copiar.
@@ -208,6 +210,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
         cursor,
         free_cells,
         display_offset: content.display_offset,
+        history: term.history_size(),
     }
 }
 

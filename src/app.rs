@@ -30,6 +30,12 @@ actions!(
         Copy,
         Paste,
         SelectAll,
+        Find,
+        FindOlder,
+        FindNewer,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         NewTerminal,
         CloseTerminal,
         RenameTerminal,
@@ -106,6 +112,10 @@ pub fn run() {
                     MenuItem::os_action("Copiar", Copy, OsAction::Copy),
                     MenuItem::os_action("Pegar", Paste, OsAction::Paste),
                     MenuItem::os_action("Seleccionar todo", SelectAll, OsAction::SelectAll),
+                    MenuItem::separator(),
+                    MenuItem::action("Buscar", Find),
+                    MenuItem::action("Coincidencia anterior", FindOlder),
+                    MenuItem::action("Coincidencia siguiente", FindNewer),
                 ]),
                 Menu::new("Terminal").items([
                     MenuItem::action("Nueva terminal", NewTerminal),
@@ -127,6 +137,11 @@ pub fn run() {
                 ]),
                 Menu::new("Ventana").items([
                     MenuItem::action("Mostrar u ocultar la barra", ToggleSidebar),
+                    MenuItem::separator(),
+                    MenuItem::action("Aumentar letra", ZoomIn),
+                    MenuItem::action("Reducir letra", ZoomOut),
+                    MenuItem::action("Tamaño normal", ZoomReset),
+                    MenuItem::separator(),
                     MenuItem::action("Minimizar", Minimize),
                 ]),
             ]);
@@ -159,14 +174,7 @@ pub fn run() {
                     });
                     let view = MainView::new(workspace, store, shell, window, cx);
                     if !problems.is_empty() {
-                        view.report_config_error(
-                            &problems.join(
-                                "
-",
-                            ),
-                            window,
-                            cx,
-                        );
+                        view.report_config_error(&problems.join("\n"), window, cx);
                     }
                     view
                 })
@@ -177,9 +185,13 @@ pub fn run() {
 }
 
 /// Atajos que se pueden cambiar en `[keys]` de `config.toml`.
-pub const SHORTCUTS: [(&str, &str); 6] = [
+pub const SHORTCUTS: [(&str, &str); 10] = [
     ("new_terminal", "cmd-t"),
     ("close_terminal", "cmd-w"),
+    ("rename_terminal", "cmd-r"),
+    ("find", "cmd-f"),
+    ("find_older", "cmd-g"),
+    ("find_newer", "cmd-shift-g"),
     ("toggle_pin", "cmd-d"),
     ("toggle_sidebar", "cmd-s"),
     ("next_space", "cmd-alt-right"),
@@ -190,6 +202,10 @@ fn shortcut_action(name: &str) -> Option<Box<dyn Action>> {
     Some(match name {
         "new_terminal" => Box::new(NewTerminal),
         "close_terminal" => Box::new(CloseTerminal),
+        "rename_terminal" => Box::new(RenameTerminal),
+        "find" => Box::new(Find),
+        "find_older" => Box::new(FindOlder),
+        "find_newer" => Box::new(FindNewer),
         "toggle_pin" => Box::new(TogglePin),
         "toggle_sidebar" => Box::new(ToggleSidebar),
         "next_space" => Box::new(NextSpace),
@@ -209,6 +225,11 @@ pub fn bind_keys(config: &Config, cx: &mut App) -> anyhow::Result<()> {
         KeyBinding::new("cmd-c", Copy, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("cmd-a", SelectAll, None),
+        // La tecla cambia según la distribución: en la española `+` no necesita Mayús.
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ZoomReset, None),
     ]);
     cx.bind_keys(
         NUMBERS

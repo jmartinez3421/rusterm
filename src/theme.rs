@@ -13,6 +13,8 @@ pub const FOREGROUND: Rgb = hex(0xd7dae0);
 pub const CURSOR: Rgb = hex(0xd7dae0);
 pub const SELECTION: Rgb = hex(0x33415c);
 pub const MUTED: Rgb = hex(0x7d8390);
+pub const MATCH: Rgb = hex(0x4d4322);
+pub const CURRENT_MATCH: Rgb = hex(0x9a6b00);
 pub const GHOST: Rgb = hex(0x6e7681);
 pub const ERROR: Rgb = hex(0xf07178);
 

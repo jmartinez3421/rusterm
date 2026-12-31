@@ -148,7 +148,7 @@ impl Element for TerminalElement {
         cx: &mut App,
     ) -> Frame {
         let config = Config::get(cx).font;
-        let font_size = px(config.size);
+        let font_size = px(Config::font_size(cx));
         let font = terminal_font(&config.family);
         let layout = GridLayout::new(bounds, cell_size(&font, font_size, window));
         let cell = layout.cell;
@@ -178,6 +178,30 @@ impl Element for TerminalElement {
         let mut fills = Vec::new();
         if snapshot.background != theme::background() {
             fills.push(fill(bounds, theme::hsla(snapshot.background)));
+        }
+        // Debajo del texto y encima de los fondos.
+        let mut highlights = Vec::new();
+        let top = snapshot.history as i64 - snapshot.display_offset as i64;
+        for (found, current) in self.view.read(cx).matches(top, layout.lines) {
+            let color = if current {
+                theme::CURRENT_MATCH
+            } else {
+                theme::MATCH
+            };
+            for line in found.start.0.max(top)..=found.end.0.min(top + layout.lines as i64 - 1) {
+                let first = if line == found.start.0 {
+                    found.start.1
+                } else {
+                    0
+                };
+                let last = if line == found.end.0 {
+                    found.end.1
+                } else {
+                    layout.cols - 1
+                };
+                let area = cell_bounds((line - top) as usize, first, last + 1 - first);
+                highlights.push(fill(area, theme::hsla(color)));
+            }
         }
         let mut lines = Vec::new();
         for (line, row) in snapshot.rows.into_iter().enumerate() {
@@ -272,6 +296,7 @@ impl Element for TerminalElement {
                 (background, cursor.origin, line)
             });
 
+        fills.extend(highlights);
         self.view.update(cx, |view, _| {
             view.layout = Some(layout);
             view.cursor_bounds = cursor_bounds;

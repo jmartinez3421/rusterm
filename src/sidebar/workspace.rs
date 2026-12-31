@@ -48,7 +48,7 @@ pub struct Tab {
     pub command: Option<String>,
     /// Nombre de un icono incluido o un emoji.
     pub icon: Option<String>,
-    /// Tiene un shell en marcha. Las sesiones siempre; los pines, desde que se activan.
+    /// Tiene un shell en marcha. Lo restaurado al abrir la app espera apagado hasta que se ve.
     pub live: bool,
 }
 
@@ -94,23 +94,29 @@ impl Space {
             .or_else(|| find(&self.sessions).map(|index| (Section::Sessions, index)))
     }
 
-    /// La viva más cercana a `id`, primero hacia abajo.
+    /// La más cercana a `id`, primero hacia abajo: una viva o, si no queda, una sesión apagada.
+    /// Los pines apagados no se encienden solos.
     fn neighbour(&self, id: TabId) -> Option<TabId> {
         let position = self.tabs().position(|tab| tab.id == id)?;
-        let live = |tab: &&Tab| tab.live;
-        self.tabs()
-            .skip(position + 1)
-            .find(live)
-            .or_else(|| self.tabs().take(position).filter(live).last())
-            .map(|tab| tab.id)
+        let near = |wanted: &dyn Fn(&Tab) -> bool| {
+            self.tabs()
+                .skip(position + 1)
+                .find(|tab| wanted(tab))
+                .or_else(|| self.tabs().take(position).filter(|tab| wanted(tab)).last())
+                .map(|tab| tab.id)
+        };
+        near(&|tab| tab.live)
+            .or_else(|| near(&|tab| self.sessions.iter().any(|session| session.id == tab.id)))
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Workspace {
     spaces: Vec<Space>,
     current: usize,
     pub sidebar_visible: bool,
+    /// Puntos que se suman al tamaño de letra.
+    pub zoom: f32,
     next_id: TabId,
 }
 
@@ -128,13 +134,16 @@ impl Default for Workspace {
 }
 
 impl Workspace {
-    /// Asigna identificadores a los pines de `spaces`. Siempre queda al menos un Espacio.
+    /// Asigna identificadores a las filas de `spaces`. Siempre queda al menos un Espacio.
     pub fn new(mut spaces: Vec<Space>, current: usize, sidebar_visible: bool) -> Self {
         if spaces.is_empty() {
             spaces.push(Space::new("Personal", SpaceColor::default()));
         }
         let mut next_id = 0;
-        for tab in spaces.iter_mut().flat_map(|space| &mut space.pins) {
+        for tab in spaces
+            .iter_mut()
+            .flat_map(|space| space.pins.iter_mut().chain(&mut space.sessions))
+        {
             tab.id = next_id;
             next_id += 1;
         }
@@ -142,6 +151,7 @@ impl Workspace {
             current: current.min(spaces.len() - 1),
             spaces,
             sidebar_visible,
+            zoom: 0.,
             next_id,
         }
     }
@@ -169,8 +179,27 @@ impl Workspace {
             .find(|tab| tab.id == id)
     }
 
-    pub fn any_live(&self) -> bool {
-        self.spaces.iter().flat_map(Space::tabs).any(|tab| tab.live)
+    /// Queda algo abierto. Los pines apagados no cuentan: siempre están ahí.
+    pub fn has_open(&self) -> bool {
+        self.spaces
+            .iter()
+            .any(|space| !space.sessions.is_empty() || space.pins.iter().any(|tab| tab.live))
+    }
+
+    /// Fila activa de un Espacio al restaurarlo, por su posición.
+    pub fn restore_active(&mut self, space: usize, position: usize) {
+        if let Some(space) = self.spaces.get_mut(space) {
+            let active = space.tabs().nth(position).map(|tab| tab.id);
+            space.active = active;
+        }
+    }
+
+    /// Recuerda dónde está una sesión, para reabrirla ahí. Un pin conserva su carpeta.
+    pub fn set_session_cwd(&mut self, id: TabId, cwd: PathBuf) {
+        let mut sessions = self.spaces.iter_mut().flat_map(|space| &mut space.sessions);
+        if let Some(tab) = sessions.find(|tab| tab.id == id) {
+            tab.cwd = Some(cwd);
+        }
     }
 
     /// Añade una sesión al Espacio actual y la activa.
@@ -368,8 +397,18 @@ mod tests {
         assert_eq!(workspace.space().active(), Some(2));
         workspace.close(2);
         assert_eq!(workspace.space().active(), None);
-        assert!(!workspace.any_live());
+        assert!(!workspace.has_open());
         assert!(workspace.space().sessions.is_empty());
+    }
+
+    #[test]
+    fn closing_falls_back_to_a_restored_session_but_not_to_a_pin() {
+        let mut workspace = workspace();
+        workspace.space_mut().sessions[0].live = false;
+        workspace.close(3);
+        assert_eq!(workspace.space().active(), Some(2));
+        workspace.close(2);
+        assert_eq!(workspace.space().active(), None);
     }
 
     #[test]

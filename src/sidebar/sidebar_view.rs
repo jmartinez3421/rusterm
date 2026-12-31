@@ -242,7 +242,7 @@ impl MainView {
         let close = tab.live.then(|| {
             button("close", "×").on_click(cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
-                view.close_tab(id, window, cx);
+                view.request_close_tab(id, window, cx);
             }))
         });
         let tint = if tab.live && tab.icon.is_some() {

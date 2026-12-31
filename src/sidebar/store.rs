@@ -1,8 +1,9 @@
-//! `state.toml`: Espacios y pines entre reinicios.
+//! `state.toml`: Espacios, pines y sesiones entre reinicios.
 
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::Context as _;
@@ -17,6 +18,8 @@ struct StateFile {
     current_space: usize,
     #[serde(default = "visible")]
     sidebar_visible: bool,
+    #[serde(default)]
+    zoom: f32,
     #[serde(default, rename = "space")]
     spaces: Vec<SpaceFile>,
 }
@@ -32,12 +35,19 @@ struct SpaceFile {
     color: SpaceColor,
     #[serde(skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+    /// Posición de la fila activa: primero pines, luego sesiones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active: Option<usize>,
     #[serde(default, rename = "pin", skip_serializing_if = "Vec::is_empty")]
-    pins: Vec<PinFile>,
+    pins: Vec<TabFile>,
+    #[serde(default, rename = "session", skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<TabFile>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct PinFile {
+struct TabFile {
+    /// Vacío en una sesión sin nombre propio.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cwd: Option<PathBuf>,
@@ -47,52 +57,74 @@ struct PinFile {
     icon: Option<String>,
 }
 
+impl TabFile {
+    fn save(tab: &Tab, command: Option<String>) -> Self {
+        Self {
+            name: tab.name.clone(),
+            cwd: tab.cwd.clone(),
+            command,
+            icon: tab.icon.clone(),
+        }
+    }
+
+    fn load(self) -> Tab {
+        Tab {
+            name: self.name,
+            cwd: self.cwd,
+            command: self.command,
+            icon: self.icon,
+            ..Default::default()
+        }
+    }
+}
+
 fn to_toml(workspace: &Workspace) -> anyhow::Result<String> {
     let spaces = workspace.spaces().iter().map(|space| SpaceFile {
         name: space.name.clone(),
         color: space.color,
         icon: space.icon.clone(),
+        active: space
+            .active()
+            .and_then(|id| space.tabs().position(|tab| tab.id == id)),
         pins: space
             .pins
             .iter()
-            .map(|tab| PinFile {
-                name: tab.name.clone(),
-                cwd: tab.cwd.clone(),
-                command: tab.command.clone(),
-                icon: tab.icon.clone(),
-            })
+            .map(|tab| TabFile::save(tab, tab.command.clone()))
+            .collect(),
+        // Reabrir una sesión no debe volver a ejecutar nada.
+        sessions: space
+            .sessions
+            .iter()
+            .map(|tab| TabFile::save(tab, None))
             .collect(),
     });
     Ok(toml::to_string(&StateFile {
         current_space: workspace.current(),
         sidebar_visible: workspace.sidebar_visible,
+        zoom: workspace.zoom,
         spaces: spaces.collect(),
     })?)
 }
 
 fn from_toml(text: &str) -> anyhow::Result<Workspace> {
     let file: StateFile = toml::from_str(text)?;
+    let mut active = Vec::new();
     let spaces = file.spaces.into_iter().map(|space| {
+        active.push(space.active);
         let mut loaded = Space::new(space.name, space.color);
         loaded.icon = space.icon;
-        loaded.pins = space
-            .pins
-            .into_iter()
-            .map(|pin| Tab {
-                name: pin.name,
-                cwd: pin.cwd,
-                command: pin.command,
-                icon: pin.icon,
-                ..Default::default()
-            })
-            .collect();
+        loaded.pins = space.pins.into_iter().map(TabFile::load).collect();
+        loaded.sessions = space.sessions.into_iter().map(TabFile::load).collect();
         loaded
     });
-    Ok(Workspace::new(
-        spaces.collect(),
-        file.current_space,
-        file.sidebar_visible,
-    ))
+    let mut workspace = Workspace::new(spaces.collect(), file.current_space, file.sidebar_visible);
+    workspace.zoom = if file.zoom.is_finite() { file.zoom } else { 0. };
+    for (index, position) in active.into_iter().enumerate() {
+        if let Some(position) = position {
+            workspace.restore_active(index, position);
+        }
+    }
+    Ok(workspace)
 }
 
 /// Lee el estado. El segundo valor indica si se puede escribir encima sin perder nada.
@@ -131,10 +163,33 @@ fn write(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Lo pendiente de escribir y el archivo. Escribe siempre lo último, y de uno en uno.
+struct Writer {
+    path: PathBuf,
+    pending: Mutex<Option<String>>,
+    disk: Mutex<()>,
+}
+
+impl Writer {
+    fn write_pending(&self) {
+        let _disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(text) = pending else { return };
+        if let Err(error) = write(&self.path, &text) {
+            log::error!("no se pudo guardar {}: {error:#}", self.path.display());
+        }
+    }
+}
+
 /// Guarda el estado en segundo plano, solo cuando cambia.
 pub struct Store {
     saved: String,
-    writer: Option<async_channel::Sender<String>>,
+    /// Ausente si no se puede escribir sin perder lo que hay.
+    writer: Option<(Arc<Writer>, async_channel::Sender<()>)>,
 }
 
 impl Store {
@@ -142,34 +197,48 @@ impl Store {
     pub fn open(path: PathBuf, cx: &App) -> (Workspace, Self) {
         let (workspace, writable) = load(&path);
         let writer = writable.then(|| {
-            let (tx, rx) = async_channel::unbounded::<String>();
+            let writer = Arc::new(Writer {
+                path,
+                pending: Mutex::default(),
+                disk: Mutex::default(),
+            });
+            let (wake, awake) = async_channel::bounded(1);
+            let background = writer.clone();
             cx.background_spawn(async move {
-                while let Ok(mut text) = rx.recv().await {
-                    while let Ok(newer) = rx.try_recv() {
-                        text = newer;
-                    }
-                    if let Err(error) = write(&path, &text) {
-                        log::error!("no se pudo guardar {}: {error:#}", path.display());
-                    }
+                while awake.recv().await.is_ok() {
+                    background.write_pending();
                 }
             })
             .detach();
-            tx
+            (writer, wake)
         });
         let saved = to_toml(&workspace).unwrap_or_default();
         (workspace, Self { saved, writer })
     }
 
     pub fn save(&mut self, workspace: &Workspace) {
-        let Some(writer) = &self.writer else { return };
+        let Some((writer, wake)) = &self.writer else {
+            return;
+        };
         match to_toml(workspace) {
             Ok(text) if text != self.saved => {
-                // El otro extremo vive tanto como la app.
-                let _ = writer.try_send(text.clone());
+                *writer
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(text.clone());
+                // Lleno significa que ya hay un aviso sin atender: escribirá este mismo texto.
+                let _ = wake.try_send(());
                 self.saved = text;
             }
             Ok(_) => {}
             Err(error) => log::error!("no se pudo convertir el estado: {error:#}"),
+        }
+    }
+
+    /// Escribe ya lo pendiente. Solo al salir: después no habría segundo plano que lo hiciera.
+    pub fn flush(&self) {
+        if let Some((writer, _)) = &self.writer {
+            writer.write_pending();
         }
     }
 }
@@ -186,27 +255,38 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_keeps_pins_and_drops_sessions() {
+    fn round_trip_keeps_everything_but_the_processes() {
         let mut workspace = Workspace::default();
         let id = workspace.open(None);
         workspace.pin(id, "api \"ñ\"".into(), Some("/srv/mi api".into()));
         workspace.set_tab_icon(id, Some("🚀".into()));
         workspace.set_space_icon(Some("house".into()));
+        let session = workspace.open(Some("/tmp".into()));
+        workspace.rename_tab(session, "pruebas");
+        workspace.set_session_cwd(session, "/tmp/otro".into());
+        workspace.set_session_cwd(id, "/no".into());
         workspace.open(None);
+        workspace.activate(session);
         workspace.select_space(1);
         workspace.sidebar_visible = false;
+        workspace.zoom = 2.;
 
         let loaded = from_toml(&to_toml(&workspace).unwrap()).unwrap();
         assert_eq!(loaded.current(), 1);
         assert!(!loaded.sidebar_visible);
+        assert_eq!(loaded.zoom, 2.);
         let space = &loaded.spaces()[0];
         assert_eq!(space.name, "Personal");
-        assert!(space.sessions.is_empty());
+        assert_eq!(space.icon.as_deref(), Some("house"));
         assert_eq!(space.pins[0].name, "api \"ñ\"");
         assert_eq!(space.pins[0].cwd, Some("/srv/mi api".into()));
         assert_eq!(space.pins[0].icon.as_deref(), Some("🚀"));
-        assert_eq!(space.icon.as_deref(), Some("house"));
-        assert!(!space.pins[0].live);
+        assert_eq!(space.sessions.len(), 2);
+        assert_eq!(space.sessions[0].name, "pruebas");
+        assert_eq!(space.sessions[0].cwd, Some("/tmp/otro".into()));
+        assert_eq!(space.active(), Some(space.sessions[0].id));
+        assert!(space.tabs().all(|tab| !tab.live));
+        assert_eq!(loaded.spaces()[1].active(), None);
     }
 
     #[test]

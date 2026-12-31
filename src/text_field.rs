@@ -1,4 +1,4 @@
-//! Campo de una línea para renombrar. El cursor siempre está al final.
+//! Campo de texto de una línea, para renombrar y buscar. El cursor siempre está al final.
 
 use std::ops::Range;
 
@@ -8,30 +8,35 @@ use gpui::{
     Subscription, UTF16Selection, Window, canvas, div, px,
 };
 
-use crate::{app::Paste, theme};
+use crate::{
+    app::{Paste, SelectAll},
+    theme,
+};
 
-pub enum NameEvent {
-    Commit,
+pub enum FieldEvent {
+    Changed,
+    Submit { shift: bool },
     Cancel,
+    Blur,
 }
 
-pub struct NameEditor {
+pub struct TextField {
     focus: FocusHandle,
     text: String,
     /// Bytes finales de `text` aún en composición (teclas muertas).
     composing: usize,
-    /// El nombre original está seleccionado: lo primero que se escriba lo sustituye.
+    /// Todo el texto está seleccionado: lo primero que se escriba lo sustituye.
     pristine: bool,
     _blur: Subscription,
 }
 
-impl EventEmitter<NameEvent> for NameEditor {}
+impl EventEmitter<FieldEvent> for TextField {}
 
-impl NameEditor {
+impl TextField {
     pub fn new(text: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let blur = cx.on_blur(&focus, window, |editor, _, cx| editor.commit(cx));
+        let blur = cx.on_blur(&focus, window, |_, _, cx| cx.emit(FieldEvent::Blur));
         Self {
             focus,
             text,
@@ -45,8 +50,11 @@ impl NameEditor {
         &self.text
     }
 
-    fn commit(&mut self, cx: &mut Context<Self>) {
-        cx.emit(NameEvent::Commit);
+    /// Vuelve a escribir en él, con todo seleccionado.
+    pub fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.pristine = !self.text.is_empty();
+        cx.notify();
     }
 
     fn insert(&mut self, text: &str, composing: bool, cx: &mut Context<Self>) {
@@ -63,13 +71,16 @@ impl NameEditor {
         } else {
             0
         };
+        cx.emit(FieldEvent::Changed);
         cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "enter" => self.commit(cx),
-            "escape" => cx.emit(NameEvent::Cancel),
+            "enter" => cx.emit(FieldEvent::Submit {
+                shift: event.keystroke.modifiers.shift,
+            }),
+            "escape" => cx.emit(FieldEvent::Cancel),
             "backspace" => {
                 if self.pristine || event.keystroke.modifiers.platform {
                     self.text.clear();
@@ -77,6 +88,7 @@ impl NameEditor {
                     self.text.pop();
                 }
                 self.pristine = false;
+                cx.emit(FieldEvent::Changed);
                 cx.notify();
             }
             _ => return,
@@ -91,7 +103,7 @@ impl NameEditor {
     }
 }
 
-impl EntityInputHandler for NameEditor {
+impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
         _: Range<usize>,
@@ -166,7 +178,7 @@ impl EntityInputHandler for NameEditor {
     }
 }
 
-impl Render for NameEditor {
+impl Render for TextField {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (editor, focus) = (cx.entity(), self.focus.clone());
         let input = canvas(
@@ -194,6 +206,9 @@ impl Render for NameEditor {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|field, _: &SelectAll, window, cx| {
+                field.select_all(window, cx);
+            }))
             .child(text)
             .child(
                 div()

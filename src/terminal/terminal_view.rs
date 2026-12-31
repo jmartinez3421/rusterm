@@ -1,6 +1,11 @@
 //! Vista del terminal: foco, teclado, ratón, portapapeles e IME.
 
-use std::{ops::Range, path::PathBuf, sync::Arc};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use alacritty_terminal::{
     event::WindowSize,
@@ -14,20 +19,24 @@ use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, PromptLevel, Render, ScrollEvent, Size, Styled, Subscription,
-    Task, TouchPhase, UTF16Selection, Window, div, px,
+    ParentElement, Pixels, Point, PromptLevel, Render, ScrollEvent, Size,
+    StatefulInteractiveElement, Styled, Subscription, Task, TouchPhase, UTF16Selection, Window,
+    div, px,
 };
 
 use super::{
     input::{self, Mods, ScrollAction},
     pty_session::{PtySession, SessionEvent},
+    search::{Match, Searcher},
     terminal_element::TerminalElement,
 };
 use crate::{
-    app::{Copy, Paste, SelectAll},
+    app::{Copy, Find, FindNewer, FindOlder, Paste, SelectAll},
     autocomplete::{Autocomplete, Candidates, Engine},
     config::Config,
     links::{Link, Probe, Target, editor},
+    sidebar::icon,
+    text_field::{FieldEvent, TextField},
     theme,
 };
 
@@ -85,6 +94,19 @@ pub enum TerminalEvent {
     Run(String),
 }
 
+/// Búsqueda abierta sobre la terminal.
+struct Search {
+    field: Entity<TextField>,
+    matches: Vec<Match>,
+    current: Option<usize>,
+    task: Option<Task<()>>,
+    refresh: Option<Task<()>>,
+    _events: Subscription,
+}
+
+/// Espera antes de repetir una búsqueda por la salida nueva.
+const SEARCH_DELAY: Duration = Duration::from_millis(150);
+
 /// Texto gris a la derecha del cursor y lo necesario para calcularlo.
 #[derive(Default)]
 struct Suggestion {
@@ -121,6 +143,7 @@ pub struct TerminalView {
     /// Posición del puntero mientras se mantiene Cmd.
     link_position: Option<Point<Pixels>>,
     link_task: Option<Task<()>>,
+    search: Option<Search>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -142,6 +165,7 @@ impl TerminalView {
                 if let Some(position) = view.link_position {
                     view.check_link(position, cx);
                 }
+                view.refresh_search(cx);
                 if session.read(cx).reads_grid() {
                     view.update_input(cx);
                 }
@@ -175,6 +199,7 @@ impl TerminalView {
             link: None,
             link_position: None,
             link_task: None,
+            search: None,
             _subscriptions: subscriptions,
         }
     }
@@ -201,12 +226,12 @@ impl TerminalView {
         if let Some(title) = session.title().filter(|title| !title.trim().is_empty()) {
             return Some(title.to_owned());
         }
-        let cwd = session.cwd()?;
-        if std::env::var_os("HOME").is_some_and(|home| cwd.as_os_str() == home) {
-            return Some("~".to_owned());
-        }
-        let name = cwd.file_name().unwrap_or(cwd.as_os_str());
-        Some(name.to_string_lossy().into_owned())
+        session.cwd().map(folder_name)
+    }
+
+    /// Lo que se interrumpiría al cerrarla.
+    pub fn running(&self, cx: &App) -> Option<String> {
+        self.session.read(cx).running()
     }
 
     /// Escribe una orden como si la tecleara el usuario.
@@ -472,6 +497,211 @@ impl TerminalView {
         .detach();
     }
 
+    /// Coincidencias en pantalla, indicando cuál es la actual.
+    pub(super) fn matches(&self, top: i64, lines: usize) -> Vec<(Match, bool)> {
+        let Some(search) = &self.search else {
+            return Vec::new();
+        };
+        let first = search.matches.partition_point(|found| found.end.0 < top);
+        search.matches[first..]
+            .iter()
+            .enumerate()
+            .take_while(|(_, found)| found.start.0 < top + lines as i64)
+            .map(|(index, found)| (*found, search.current == Some(first + index)))
+            .collect()
+    }
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(search) = &self.search {
+            return search
+                .field
+                .update(cx, |field, cx| field.select_all(window, cx));
+        }
+        // Lo seleccionado suele ser lo que se quiere buscar.
+        let selected = self.session.read(cx).term().lock().selection_to_string();
+        let text = selected
+            .filter(|text| !text.contains('\n'))
+            .unwrap_or_default();
+        let field = cx.new(|cx| TextField::new(text, window, cx));
+        let events = cx.subscribe_in(&field, window, |view, _, event, window, cx| match event {
+            FieldEvent::Changed => view.search(false, cx),
+            FieldEvent::Submit { shift } => view.step_match(*shift, cx),
+            FieldEvent::Cancel => view.close_search(window, cx),
+            FieldEvent::Blur => {}
+        });
+        self.search = Some(Search {
+            field,
+            matches: Vec::new(),
+            current: None,
+            task: None,
+            refresh: None,
+            _events: events,
+        });
+        self.search(false, cx);
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Busca en segundo plano. Al repetirla porque hay salida nueva, `keep` conserva la
+    /// coincidencia en la que se estaba y no mueve la vista.
+    fn search(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let term = self.session.read(cx).term().clone();
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let text = search.field.read(cx).text().to_owned();
+        let results = cx.background_spawn(async move {
+            let mut matches = Vec::new();
+            if let Some(mut searcher) = Searcher::new(&text) {
+                while searcher.step(&term.lock(), &mut matches) {}
+            }
+            matches
+        });
+        search.task = Some(cx.spawn(async move |view, cx| {
+            let matches = results.await;
+            // Falla solo si la terminal ya se ha cerrado.
+            let _ = view.update(cx, |view, cx| view.show_matches(matches, keep, cx));
+        }));
+    }
+
+    fn show_matches(&mut self, matches: Vec<Match>, keep: bool, cx: &mut Context<Self>) {
+        let bottom = {
+            let term = self.session.read(cx).term().lock();
+            let last = term.history_size() + term.screen_lines() - term.grid().display_offset();
+            (last as i64 - 1, usize::MAX)
+        };
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let previous = search.current.and_then(|index| search.matches.get(index));
+        let anchor = previous
+            .filter(|_| keep)
+            .map_or(bottom, |found| found.start);
+        // La más cercana hacia arriba: en un terminal lo interesante suele ser lo último.
+        let before = matches.partition_point(|found| found.start <= anchor);
+        search.current = (!matches.is_empty()).then(|| before.saturating_sub(1));
+        search.matches = matches;
+        if !keep {
+            self.reveal_match(cx);
+        }
+        cx.notify();
+    }
+
+    /// La salida nueva puede traer coincidencias. Se agrupa para no buscar en cada frame.
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        if search.refresh.is_some() {
+            return;
+        }
+        search.refresh = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            let _ = view.update(cx, |view, cx| {
+                if let Some(search) = &mut view.search {
+                    search.refresh = None;
+                }
+                view.search(true, cx);
+            });
+        }));
+    }
+
+    /// Pasa a otra coincidencia, dando la vuelta en los extremos.
+    fn step_match(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let count = search.matches.len();
+        if let Some(current) = &mut search.current {
+            *current = (*current + if down { 1 } else { count - 1 }) % count;
+        }
+        self.reveal_match(cx);
+        cx.notify();
+    }
+
+    /// Desplaza el historial si la coincidencia actual no se ve, dejándola en el centro.
+    fn reveal_match(&self, cx: &App) {
+        let found = self
+            .search
+            .as_ref()
+            .and_then(|search| search.matches.get(search.current?));
+        let Some(found) = found else { return };
+        let mut term = self.session.read(cx).term().lock();
+        let (history, lines) = (term.history_size() as i64, term.screen_lines() as i64);
+        let offset = term.grid().display_offset() as i64;
+        let line = found.start.0 - history;
+        if (-offset..lines - offset).contains(&line) {
+            return;
+        }
+        let wanted = (lines / 2 - line).clamp(0, history);
+        term.scroll_display(Scroll::Delta((wanted - offset) as i32));
+    }
+
+    fn render_search(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let search = self.search.as_ref()?;
+        let position = match search.current {
+            Some(current) => format!("{}/{}", current + 1, search.matches.len()),
+            None if search.field.read(cx).text().is_empty() => String::new(),
+            None => "Nada".to_owned(),
+        };
+        let button = |id: &'static str, name: &'static str| {
+            div()
+                .id(id)
+                .size(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .hover(|style| style.bg(theme::hsla(theme::active())))
+                .child(icon::control(name, px(13.), theme::hsla(theme::MUTED)))
+        };
+        let bar = div()
+            .absolute()
+            .top(px(4.))
+            .right(px(12.))
+            .w(px(280.))
+            .h(px(32.))
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(10.))
+            .pr(px(6.))
+            .rounded(px(8.))
+            .shadow_lg()
+            .border_1()
+            .border_color(theme::hsla(theme::active()))
+            .bg(theme::hsla(theme::hover()))
+            .text_size(px(12.5))
+            .text_color(theme::hsla(theme::FOREGROUND))
+            .child(search.field.clone())
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .text_color(theme::hsla(theme::MUTED))
+                    .child(position),
+            )
+            .child(
+                button("older", "chevron-up")
+                    .on_click(cx.listener(|view, _, _, cx| view.step_match(false, cx))),
+            )
+            .child(
+                button("newer", "chevron-down")
+                    .on_click(cx.listener(|view, _, _, cx| view.step_match(true, cx))),
+            )
+            .child(
+                button("close-search", "x")
+                    .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
+            );
+        Some(bar)
+    }
+
     fn mode(&self, cx: &App) -> TermMode {
         *self.session.read(cx).term().lock().mode()
     }
@@ -493,8 +723,9 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.composing.is_empty() {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Con la búsqueda abierta, las teclas que no usa el campo llegan aquí de rebote.
+        if !self.composing.is_empty() || !self.focus.is_focused(window) {
             return;
         }
         let keystroke = &event.keystroke;
@@ -714,6 +945,15 @@ impl TerminalView {
     }
 }
 
+/// Nombre corto de una carpeta, para usarlo de título.
+pub fn folder_name(path: &Path) -> String {
+    if std::env::var_os("HOME").is_some_and(|home| path.as_os_str() == home) {
+        return "~".to_owned();
+    }
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
 /// Primera palabra de `text`, con los espacios que lleve delante.
 fn next_word(text: &str) -> &str {
     let start = text.len() - text.trim_start().len();
@@ -833,6 +1073,7 @@ impl Render for TerminalView {
             None => content.child(TerminalElement::new(cx.entity())),
         };
         div()
+            .relative()
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -840,13 +1081,23 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(|view, _: &FindOlder, window, cx| {
+                if view.search.is_some() {
+                    view.step_match(false, cx);
+                } else {
+                    view.find(&Find, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &FindNewer, _, cx| view.step_match(true, cx)))
             .child(content)
+            .children(self.render_search(cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use gpui::{KeyBinding, ScrollDelta, TestAppContext, VisualTestContext, point, size};
 
@@ -893,6 +1144,8 @@ mod tests {
                 KeyBinding::new("cmd-c", Copy, None),
                 KeyBinding::new("cmd-v", Paste, None),
                 KeyBinding::new("cmd-a", SelectAll, None),
+                KeyBinding::new("cmd-f", Find, None),
+                KeyBinding::new("cmd-g", FindOlder, None),
             ]);
         });
         let options = tty::Options {
@@ -1319,5 +1572,62 @@ mod tests {
                 .trim(),
             format!("{}:15:5", folder.join("a.rs").display())
         );
+    }
+
+    fn matches(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> (Option<usize>, usize) {
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let search = view.search.as_ref().expect("búsqueda abierta");
+            (search.current, search.matches.len())
+        })
+    }
+
+    #[gpui::test]
+    fn finding_walks_the_history(cx: &mut TestAppContext) {
+        let (view, cx) = open("seq -f 'linea%g.' 1 300; cat", cx);
+        wait_for(&view, cx, "linea300.");
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("LINEA");
+        assert_eq!(matches(&view, cx).1, 0, "con mayúsculas distingue");
+        cx.simulate_keystrokes("cmd-backspace");
+        cx.simulate_input("linea1");
+        // 1, 10-19 y 100-199; empieza por la última.
+        assert_eq!(matches(&view, cx), (Some(110), 111));
+        assert!(screen(&view, cx).contains("linea199."));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(matches(&view, cx).0, Some(109));
+        cx.simulate_keystrokes("shift-enter shift-enter");
+        assert_eq!(matches(&view, cx).0, Some(0), "da la vuelta");
+        assert!(screen(&view, cx).contains("linea1."));
+        cx.simulate_keystrokes("cmd-g");
+        assert_eq!(matches(&view, cx).0, Some(110));
+
+        // Nada de lo escrito en el campo llega al programa, y después el teclado vuelve.
+        cx.simulate_keystrokes("left escape");
+        view.read_with(cx, |view, _| assert!(view.search.is_none()));
+        cx.simulate_input("fin");
+        wait_for(&view, cx, "fin");
+        assert!(!screen(&view, cx).contains("LINEA"));
+    }
+
+    #[gpui::test]
+    fn new_output_updates_the_matches_without_moving(cx: &mut TestAppContext) {
+        let (view, cx) = open("echo aguja; cat", cx);
+        wait_for(&view, cx, "aguja");
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_input("aguja");
+        assert_eq!(matches(&view, cx), (Some(0), 1));
+        view.read_with(cx, |view, cx| view.run("otra aguja", cx));
+        let start = Instant::now();
+        // El eco del terminal y lo que repite `cat`.
+        while matches(&view, cx) != (Some(0), 3) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                matches(&view, cx)
+            );
+            cx.executor().advance_clock(SEARCH_DELAY * 2);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
