@@ -122,6 +122,10 @@ opacity = 0.9
 
 ## Novedades
 
+### 0.2.1 · 31 de diciembre de 2026
+
+- La franja de cada orden es simétrica: lleva una fila en blanco encima y otra debajo.
+
 ### 0.2.0 · 31 de diciembre de 2026
 
 - **Cada orden se distingue de su salida**, con una franja de fondo y una línea que la separa de la anterior.
