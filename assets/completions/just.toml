@@ -1,0 +1,4 @@
+# Ejemplo: lista fija de subcomandos.
+trigger = "justfile"
+command = "just"
+subcommands = ["--list", "--choose"]

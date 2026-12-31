@@ -3,7 +3,7 @@
 use alacritty_terminal::{
     event::EventListener,
     grid::Dimensions,
-    index::Point,
+    index::{Column, Point},
     term::{Term, cell::Flags, point_to_viewport},
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
@@ -63,6 +63,8 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     pub background: Rgb,
     pub cursor: Option<Cursor>,
+    /// Celdas vacías desde el cursor hacia la derecha: el sitio que hay para una sugerencia.
+    pub free_cells: usize,
 }
 
 /// Copia lo visible. Se llama con `Term` bloqueado, así que no hace nada más que copiar.
@@ -189,10 +191,21 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
         }
     }
 
+    let free_cells = if cursor.is_some() && content.display_offset == 0 {
+        let point = content.cursor.point;
+        let row = &term.grid()[point.line];
+        (point.column.0..term.columns())
+            .take_while(|column| row[Column(*column)].c == ' ')
+            .count()
+    } else {
+        0
+    };
+
     Snapshot {
         rows,
         background,
         cursor,
+        free_cells,
     }
 }
 
@@ -214,7 +227,7 @@ mod tests {
     use alacritty_terminal::{
         event::VoidListener,
         grid::Scroll,
-        index::{Column, Line, Point, Side},
+        index::{Line, Side},
         selection::{Selection, SelectionType},
         term::{Config, test::TermSize},
         vte::ansi::Processor,
@@ -325,6 +338,17 @@ mod tests {
         let shot = snapshot(&term, false);
         assert_eq!(shot.cursor.unwrap().shape, CursorShape::HollowBlock);
         assert_eq!(shot.rows[0].runs[0].text, "ab");
+    }
+
+    #[test]
+    fn free_cells_stop_at_the_right_prompt() {
+        assert_eq!(snapshot(&term("ab"), true).free_cells, 18);
+        assert_eq!(
+            snapshot(&term("ab\x1b[1;11Hx\x1b[1;3H"), true).free_cells,
+            8
+        );
+        assert_eq!(snapshot(&term("ab\x1b[1;1H"), true).free_cells, 0);
+        assert_eq!(snapshot(&term("\x1b[?25l"), true).free_cells, 0);
     }
 
     #[test]

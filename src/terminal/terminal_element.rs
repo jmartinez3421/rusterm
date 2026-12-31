@@ -34,6 +34,7 @@ pub struct Frame {
     cursor: Option<PaintQuad>,
     cursor_bounds: Option<Bounds<Pixels>>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
+    suggestion: Option<(Point<Pixels>, ShapedLine)>,
     composing: Option<(PaintQuad, Point<Pixels>, ShapedLine)>,
     line_height: Pixels,
 }
@@ -79,6 +80,18 @@ fn text_run(len: usize, font: &Font, color: Rgb, style: RunStyle) -> TextRun {
             thickness: px(1.),
         }),
     }
+}
+
+/// Parte de `text` que cabe en `cells` celdas. Se corta antes de un carácter que no sea de una
+/// sola celda: no compensa descuadrar la línea por una sugerencia.
+fn fitting(text: &str, cells: usize) -> Option<&str> {
+    let end = text
+        .char_indices()
+        .take(cells)
+        .take_while(|(_, char)| *char < '\u{300}')
+        .last()
+        .map(|(index, char)| index + char.len_utf8())?;
+    Some(&text[..end])
 }
 
 fn cursor_quad(cursor: &Cursor, bounds: Bounds<Pixels>) -> PaintQuad {
@@ -142,6 +155,7 @@ impl Element for TerminalElement {
         let view = self.view.read(cx);
         let focused = view.focus().is_focused(window) && window.is_window_active();
         let composing = view.composing().to_owned();
+        let suggestion = view.suggestion().map(str::to_owned);
         let session = view.session().clone();
         let snapshot = session.update(cx, |session, _| {
             session.set_size(layout.window_size());
@@ -188,6 +202,32 @@ impl Element for TerminalElement {
         let cursor_bounds = snapshot
             .cursor
             .map(|cursor| cell_bounds(cursor.line, cursor.col, cursor.cells));
+        let suggestion = suggestion
+            .filter(|_| focused && composing.is_empty())
+            .and_then(|text| Some(fitting(&text, snapshot.free_cells)?.to_owned()))
+            .zip(snapshot.cursor)
+            .zip(cursor_bounds)
+            .map(|((visible, cursor), bounds)| {
+                // El primer carácter queda bajo el cursor de bloque: se pinta en negativo.
+                let first = visible.chars().next().map_or(0, char::len_utf8);
+                let under = if cursor.shape == CursorShape::Block {
+                    theme::BACKGROUND
+                } else {
+                    theme::GHOST
+                };
+                let style = RunStyle::default();
+                let mut runs = vec![text_run(first, &font, under, style)];
+                if visible.len() > first {
+                    runs.push(text_run(visible.len() - first, &font, theme::GHOST, style));
+                }
+                let line = window.text_system().shape_line(
+                    SharedString::from(visible),
+                    FONT_SIZE,
+                    &runs,
+                    Some(cell.width),
+                );
+                (bounds.origin, line)
+            });
         let composing = cursor_bounds
             .filter(|_| !composing.is_empty())
             .map(|cursor| {
@@ -210,6 +250,7 @@ impl Element for TerminalElement {
         self.view.update(cx, |view, _| {
             view.layout = Some(layout);
             view.cursor_bounds = cursor_bounds;
+            view.set_suggestion_visible(suggestion.is_some());
         });
         Frame {
             hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -220,6 +261,7 @@ impl Element for TerminalElement {
                 .map(|(cursor, bounds)| cursor_quad(&cursor, bounds)),
             cursor_bounds,
             lines,
+            suggestion,
             composing,
             line_height: cell.height,
         }
@@ -256,6 +298,9 @@ impl Element for TerminalElement {
         for (origin, line) in &frame.lines {
             paint_line(*origin, line, window);
         }
+        if let Some((origin, line)) = &frame.suggestion {
+            paint_line(*origin, line, window);
+        }
         if let Some((background, origin, line)) = frame.composing.take() {
             window.paint_quad(background);
             paint_line(origin, &line, window);
@@ -287,5 +332,18 @@ impl Element for TerminalElement {
                 view.update(cx, |view, cx| view.on_scroll(event, cx));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggestions_are_cut_to_the_free_space() {
+        assert_eq!(fitting("test --all", 4), Some("test"));
+        assert_eq!(fitting("año", 10), Some("año"));
+        assert_eq!(fitting("a日", 10), Some("a"));
+        assert_eq!(fitting("test", 0), None);
     }
 }

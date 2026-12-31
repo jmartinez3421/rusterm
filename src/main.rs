@@ -1,4 +1,5 @@
 mod app;
+mod autocomplete;
 mod main_view;
 mod sidebar;
 mod terminal;

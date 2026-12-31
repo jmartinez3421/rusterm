@@ -1,6 +1,6 @@
 //! Vista del terminal: foco, teclado, ratón, portapapeles e IME.
 
-use std::{ops::Range, path::PathBuf};
+use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use alacritty_terminal::{
     event::WindowSize,
@@ -14,7 +14,7 @@ use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollEvent, Size, Styled, Subscription, TouchPhase, UTF16Selection, Window, div, px,
+    ScrollEvent, Size, Styled, Subscription, Task, TouchPhase, UTF16Selection, Window, div, px,
 };
 
 use super::{
@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{
     app::{Copy, Paste, SelectAll},
+    autocomplete::{Autocomplete, Candidates, Engine},
     theme,
 };
 
@@ -79,6 +80,19 @@ pub enum TerminalEvent {
     LabelChanged,
 }
 
+/// Texto gris a la derecha del cursor y lo necesario para calcularlo.
+#[derive(Default)]
+struct Suggestion {
+    input: Option<String>,
+    rest: Option<String>,
+    /// Se está viendo: solo entonces se puede aceptar o descartar.
+    visible: bool,
+    /// Descartada con Esc hasta que cambie la línea.
+    dismissed: bool,
+    candidates: Arc<Candidates>,
+    scan: Option<Task<()>>,
+}
+
 pub struct TerminalView {
     session: Entity<PtySession>,
     focus: FocusHandle,
@@ -94,6 +108,7 @@ pub struct TerminalView {
     /// Desplazamiento del trackpad que aún no llega a una línea.
     scroll_remainder: Pixels,
     error: Option<String>,
+    suggestion: Suggestion,
     _subscriptions: [Subscription; 3],
 }
 
@@ -110,7 +125,12 @@ impl TerminalView {
         let session = cx.new(|cx| PtySession::new(options, cx));
         let focus = cx.focus_handle();
         let subscriptions = [
-            cx.observe(&session, |_, _, cx| cx.notify()),
+            cx.observe(&session, |view, session, cx| {
+                if session.read(cx).reads_grid() {
+                    view.update_input(cx);
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(&session, window, Self::on_session_event),
             cx.observe_window_activation(window, |view, window, cx| {
                 if view.mode(cx).contains(TermMode::FOCUS_IN_OUT) {
@@ -135,6 +155,7 @@ impl TerminalView {
             reported_cell: None,
             scroll_remainder: px(0.),
             error: None,
+            suggestion: Suggestion::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -207,11 +228,117 @@ impl TerminalView {
                 self.error = Some(format!("No se pudo abrir el shell: {message}"));
                 cx.notify();
             }
-            SessionEvent::TitleChanged | SessionEvent::CwdChanged => {
+            SessionEvent::TitleChanged => cx.emit(TerminalEvent::LabelChanged),
+            SessionEvent::CwdChanged => {
                 cx.emit(TerminalEvent::LabelChanged);
+                self.scan(cx);
+            }
+            SessionEvent::LineChanged => self.update_input(cx),
+            SessionEvent::CommandStarted => {
+                if let Some((engine, cwd, input)) = self.command(cx) {
+                    engine.record(&cwd, &input);
+                }
+            }
+            SessionEvent::CommandNotFound => {
+                if let Some((engine, cwd, input)) = self.command(cx) {
+                    engine.forget(&cwd, &input);
+                }
             }
             SessionEvent::Bell => window.play_system_bell(),
         }
+    }
+
+    fn engine(cx: &App) -> Option<Arc<Engine>> {
+        Some(cx.try_global::<Autocomplete>()?.0.clone())
+    }
+
+    /// Última línea escrita y dónde.
+    fn command(&self, cx: &App) -> Option<(Arc<Engine>, PathBuf, String)> {
+        let input = self.suggestion.input.clone()?;
+        Some((Self::engine(cx)?, self.cwd(cx)?, input))
+    }
+
+    fn update_input(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.session.read(cx).input() else {
+            // Al ejecutar se conserva `input`: es la orden que se registra en el historial.
+            self.suggestion.rest = None;
+            return cx.notify();
+        };
+        let previous = self.suggestion.input.replace(input);
+        let current = self.suggestion.input.as_deref().unwrap_or_default();
+        if previous.as_deref() != Some(current) {
+            self.suggestion.dismissed = false;
+            // Al empezar una línea se comprueba si el proyecto ha cambiado.
+            if previous.is_none_or(|previous| previous.is_empty()) && !current.is_empty() {
+                self.scan(cx);
+            }
+        }
+        self.update_suggestion(cx);
+    }
+
+    fn update_suggestion(&mut self, cx: &mut Context<Self>) {
+        let suggestion = &self.suggestion;
+        self.suggestion.rest = if suggestion.dismissed || self.session.read(cx).input().is_none() {
+            None
+        } else {
+            self.command(cx).and_then(|(engine, cwd, input)| {
+                engine.suggest(&cwd, &input, &suggestion.candidates)
+            })
+        };
+        cx.notify();
+    }
+
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        let Some((engine, cwd)) = Self::engine(cx).zip(self.cwd(cx)) else {
+            return;
+        };
+        let scan = cx.background_spawn(async move { engine.scan(&cwd) });
+        self.suggestion.scan = Some(cx.spawn(async move |view, cx| {
+            let candidates = scan.await;
+            // Falla solo si la terminal ya se ha cerrado.
+            let _ = view.update(cx, |view, cx| {
+                if !Arc::ptr_eq(&view.suggestion.candidates, &candidates) {
+                    view.suggestion.candidates = candidates;
+                    view.update_suggestion(cx);
+                }
+            });
+        }));
+    }
+
+    pub(super) fn suggestion(&self) -> Option<&str> {
+        self.suggestion.rest.as_deref()
+    }
+
+    pub(super) fn set_suggestion_visible(&mut self, visible: bool) {
+        self.suggestion.visible = visible;
+    }
+
+    /// Acepta o descarta la sugerencia. Devuelve `false` si la tecla no es para ella.
+    fn suggestion_key(&mut self, key: &str, mods: Mods, cx: &mut Context<Self>) -> bool {
+        if !self.suggestion.visible {
+            return false;
+        }
+        let Some(rest) = &self.suggestion.rest else {
+            return false;
+        };
+        let only_alt = Mods {
+            alt: true,
+            ..Default::default()
+        };
+        let accepted = match key {
+            "right" if mods == Mods::default() => rest.clone(),
+            "right" if mods == only_alt => next_word(rest).to_owned(),
+            "escape" if mods == Mods::default() => {
+                self.suggestion.dismissed = true;
+                self.update_suggestion(cx);
+                return true;
+            }
+            _ => return false,
+        };
+        // La siguiente llegará cuando el shell confirme la línea nueva.
+        self.suggestion.rest = None;
+        self.type_bytes(accepted.into_bytes(), cx);
+        true
     }
 
     fn mode(&self, cx: &App) -> TermMode {
@@ -241,6 +368,9 @@ impl TerminalView {
         }
         let keystroke = &event.keystroke;
         let mods = mods(keystroke.modifiers);
+        if self.suggestion_key(&keystroke.key, mods, cx) {
+            return cx.stop_propagation();
+        }
         let mode = self.mode(cx);
 
         let only_shift = Mods {
@@ -440,6 +570,15 @@ impl TerminalView {
     }
 }
 
+/// Primera palabra de `text`, con los espacios que lleve delante.
+fn next_word(text: &str) -> &str {
+    let start = text.len() - text.trim_start().len();
+    let end = text[start..]
+        .find(char::is_whitespace)
+        .map_or(text.len(), |end| start + end);
+    &text[..end]
+}
+
 fn mods(modifiers: Modifiers) -> Mods {
     Mods {
         shift: modifiers.shift,
@@ -566,7 +705,7 @@ mod tests {
 
     use gpui::{KeyBinding, ScrollDelta, TestAppContext, VisualTestContext, point, size};
 
-    use super::*;
+    use super::{super::pty_session::install_integration, *};
 
     fn layout(width: f32, height: f32) -> GridLayout {
         let bounds = Bounds::new(point(px(10.), px(40.)), size(px(width), px(height)));
@@ -785,5 +924,155 @@ mod tests {
         cx.run_until_parked();
         let layout = view.read_with(cx, |view, _| view.layout).unwrap();
         assert_eq!((layout.cols, layout.lines), (2, 1));
+    }
+
+    /// zsh de verdad, con la integración y una carpeta personal temporal que es un proyecto Cargo.
+    fn open_zsh<'a>(
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TerminalView>, &'a mut VisualTestContext) {
+        let home = std::env::temp_dir().join(format!("rust-term-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        std::fs::write(home.join(".zshrc"), "PS1='listo> '; RPS1='derecha'").unwrap();
+        std::fs::write(home.join("Cargo.toml"), "[package]\nname='a'").unwrap();
+        let integration = install_integration(home.join("shell")).unwrap();
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.set_global(Autocomplete(Arc::new(Engine::new(
+                home.join("completions"),
+            ))));
+        });
+        let options = tty::Options {
+            shell: Some(tty::Shell::new("/bin/zsh".into(), vec![])),
+            working_directory: Some(home.clone()),
+            env: [
+                ("HOME", home.as_path()),
+                ("ZDOTDIR", integration.as_path()),
+                ("TERM", std::path::Path::new("xterm-256color")),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_str().unwrap().to_owned()))
+            .into(),
+            ..Default::default()
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let view = TerminalView::new(options, window, cx);
+            // Solo se sugiere en la ventana activa.
+            window.activate_window();
+            window.focus(&view.focus, cx);
+            view
+        });
+        wait_for(&view, cx, "listo>");
+        wait_for_input(&view, cx, "");
+        (view, cx)
+    }
+
+    #[track_caller]
+    fn wait_for_view(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&TerminalView, &App) -> bool,
+    ) {
+        let start = Instant::now();
+        loop {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, cx| done(view, cx)) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no llega {what:?}; sugerencia {:?}, pantalla {:?}",
+                view.read_with(cx, |view, _| view.suggestion.rest.clone()),
+                screen(view, cx)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[track_caller]
+    fn wait_for_input(view: &Entity<TerminalView>, cx: &mut VisualTestContext, text: &str) {
+        wait_for_view(view, cx, text, |view, cx| {
+            view.session.read(cx).input().as_deref() == Some(text)
+        });
+    }
+
+    #[track_caller]
+    fn wait_for_suggestion(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        text: Option<&str>,
+    ) {
+        wait_for_view(view, cx, text.unwrap_or("nada"), |view, _| {
+            view.suggestion() == text && view.suggestion.visible == text.is_some()
+        });
+    }
+
+    #[gpui::test]
+    fn suggests_accepts_and_dismisses(cx: &mut TestAppContext) {
+        let (view, cx) = open_zsh("sugerir", cx);
+        cx.simulate_input("cargo te");
+        wait_for_suggestion(&view, cx, Some("st"));
+        assert!(
+            !screen(&view, cx).contains("test"),
+            "todavía no se ha escrito"
+        );
+        cx.simulate_keystrokes("right");
+        wait_for_input(&view, cx, "cargo test");
+        wait_for_suggestion(&view, cx, None);
+
+        // Palabra a palabra.
+        cx.simulate_keystrokes("ctrl-u");
+        wait_for_input(&view, cx, "");
+        cx.simulate_input("cargo build --");
+        wait_for_suggestion(&view, cx, Some("release"));
+        cx.simulate_keystrokes("ctrl-u");
+        cx.simulate_input("car");
+        wait_for_suggestion(&view, cx, Some("go run"));
+        cx.simulate_keystrokes("alt-right");
+        wait_for_input(&view, cx, "cargo");
+        wait_for_suggestion(&view, cx, Some(" run"));
+
+        // Esc descarta hasta que la línea cambia, y no llega al shell.
+        cx.simulate_keystrokes("escape");
+        wait_for_suggestion(&view, cx, None);
+        cx.simulate_input(" ");
+        wait_for_suggestion(&view, cx, Some("run"));
+
+        // Con el cursor en medio no se sugiere, y la flecha vuelve a ser una flecha.
+        cx.simulate_keystrokes("left");
+        wait_for_suggestion(&view, cx, None);
+        cx.simulate_keystrokes("right");
+        wait_for_suggestion(&view, cx, Some("run"));
+    }
+
+    #[gpui::test]
+    fn executed_commands_are_remembered_unless_they_do_not_exist(cx: &mut TestAppContext) {
+        let (view, cx) = open_zsh("historial", cx);
+        cx.simulate_input("echo recordado");
+        wait_for_input(&view, cx, "echo recordado");
+        cx.simulate_keystrokes("enter");
+        wait_for_input(&view, cx, "");
+        cx.simulate_input("e");
+        wait_for_suggestion(&view, cx, Some("cho recordado"));
+        cx.simulate_keystrokes("ctrl-u");
+        cx.simulate_input("ordeninexistente");
+        wait_for_input(&view, cx, "ordeninexistente");
+        cx.simulate_keystrokes("enter");
+        wait_for_input(&view, cx, "");
+        cx.simulate_input("orden");
+        wait_for_input(&view, cx, "orden");
+        wait_for_suggestion(&view, cx, None);
+    }
+
+    #[gpui::test]
+    fn programs_cannot_forge_the_edited_line(cx: &mut TestAppContext) {
+        let (view, cx) = open("printf '\\033]6973;clave;1;cargo te\\007listo'; cat", cx);
+        wait_for(&view, cx, "listo");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.session.read(cx).input(), None);
+        });
     }
 }

@@ -1,0 +1,9 @@
+# Ejemplo: tareas de Deno.
+trigger = "deno.json"
+command = "deno"
+subcommands = ["test", "fmt", "lint", "check ."]
+
+[[extract]]
+format = "json"
+keys = "tasks"
+template = "deno task {key}"

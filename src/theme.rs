@@ -14,6 +14,7 @@ pub const SIDEBAR: Rgb = hex(0x1a1d23);
 pub const HOVER: Rgb = hex(0x22262e);
 pub const ACTIVE: Rgb = hex(0x2b303a);
 pub const MUTED: Rgb = hex(0x7d8390);
+pub const GHOST: Rgb = hex(0x6e7681);
 pub const ERROR: Rgb = hex(0xf07178);
 
 const ANSI: [Rgb; 16] = [

@@ -17,6 +17,7 @@ use std::{
 
 use alacritty_terminal::{
     event::{Event, EventListener, OnResize, WindowSize},
+    grid::Dimensions,
     index::Point,
     sync::FairMutex,
     term::Term,
@@ -54,6 +55,8 @@ pub enum PtyEvent {
     Mark {
         mark: OscMark,
         cursor: Point,
+        /// Líneas de historial en ese momento: con ellas `cursor` sigue valiendo tras un scroll.
+        history: usize,
     },
     Exited,
     Failed(String),
@@ -351,6 +354,7 @@ impl PtyLoop {
                 marks.push(PtyEvent::Mark {
                     mark,
                     cursor: term.grid().cursor.point,
+                    history: term.history_size(),
                 });
                 rest = &rest[consumed..];
             }
@@ -406,7 +410,6 @@ mod tests {
     use std::{collections::HashMap, time::Duration};
 
     use alacritty_terminal::{
-        grid::Dimensions,
         index::{Column, Line},
         term::{Config, test::TermSize},
     };
@@ -575,6 +578,7 @@ mod tests {
             PtyEvent::Mark {
                 mark: OscMark::CommandStart,
                 cursor,
+                ..
             } => Some(*cursor),
             _ => None,
         });

@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui::{
@@ -12,9 +13,10 @@ use gpui::{
 };
 
 use crate::{
+    autocomplete::{Autocomplete, Engine},
     main_view::MainView,
     sidebar::store::Store,
-    terminal::pty_session::{launch_directory, shell_options},
+    terminal::pty_session::{install_integration, launch_directory, shell_options},
 };
 
 actions!(
@@ -97,6 +99,10 @@ pub fn run() {
             ]),
         ]);
 
+        cx.set_global(Autocomplete(Arc::new(Engine::new(
+            config_directory().join("completions"),
+        ))));
+
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -115,8 +121,10 @@ pub fn run() {
             cx.new(|cx| {
                 let (workspace, store) = Store::open(config_directory().join("state.toml"), cx);
                 let launch = launch_directory();
-                let shell =
-                    Rc::new(move |cwd: Option<&Path>| shell_options(cwd.or(launch.as_deref())));
+                let integration = install_integration(config_directory().join("shell"));
+                let shell = Rc::new(move |cwd: Option<&Path>| {
+                    shell_options(cwd.or(launch.as_deref()), integration.as_deref())
+                });
                 MainView::new(workspace, store, shell, window, cx)
             })
         })

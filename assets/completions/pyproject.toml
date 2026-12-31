@@ -1,0 +1,9 @@
+# Ejemplo: scripts de un proyecto Python con uv.
+trigger = "pyproject.toml"
+command = "uv"
+subcommands = ["sync", "run pytest", "add ", "lock"]
+
+[[extract]]
+format = "toml"
+keys = "project.scripts"
+template = "uv run {key}"

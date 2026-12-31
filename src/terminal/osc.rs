@@ -1,8 +1,9 @@
-//! Escáner de OSC 7 (directorio) y OSC 133 (marcas del shell). Puro y tolerante a cortes.
+//! Escáner de OSC 7 (directorio), OSC 133 (marcas del shell) y OSC 6973 (línea en edición, propia
+//! de `assets/shell/zshenv.zsh`). Puro y tolerante a cortes.
 
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 
-const MAX_OSC_LEN: usize = 4096;
+const MAX_OSC_LEN: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OscMark {
@@ -11,6 +12,12 @@ pub enum OscMark {
     CommandStart,
     OutputStart,
     CommandEnd(Option<i32>),
+    Line {
+        key: String,
+        /// El cursor está al final del texto.
+        at_end: bool,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -98,6 +105,14 @@ fn parse(payload: &[u8]) -> Option<OscMark> {
             OsString::from_vec(percent_decode(path)).into(),
         ));
     }
+    if let Some(line) = payload.strip_prefix(b"6973;") {
+        let mut parts = std::str::from_utf8(line).ok()?.splitn(3, ';');
+        return Some(OscMark::Line {
+            key: parts.next()?.to_owned(),
+            at_end: parts.next()? == "1",
+            text: parts.next()?.to_owned(),
+        });
+    }
     let mut parts = payload.strip_prefix(b"133;")?.split(|byte| *byte == b';');
     match parts.next()? {
         b"A" => Some(OscMark::PromptStart),
@@ -178,6 +193,21 @@ mod tests {
                 OscMark::Cwd("/Users/a/mi app".into()),
                 OscMark::Cwd("/tmp/ñ".into())
             ]
+        );
+    }
+
+    #[test]
+    fn the_edited_line_may_contain_separators() {
+        assert_eq!(
+            marks(&[
+                "\x1b]6973;k1;1;echo ñ; ls\x07".as_bytes(),
+                b"\x1b]6973;k1\x07"
+            ]),
+            [OscMark::Line {
+                key: "k1".into(),
+                at_end: true,
+                text: "echo ñ; ls".into()
+            }]
         );
     }
 
