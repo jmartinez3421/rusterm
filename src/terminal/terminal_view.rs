@@ -90,6 +90,8 @@ impl GridLayout {
 pub enum TerminalEvent {
     Exited,
     LabelChanged,
+    /// Se ha pulsado con el ratón.
+    Pressed,
     CommandStarted,
     CommandEnded {
         command: String,
@@ -247,6 +249,12 @@ impl TerminalView {
         self.session
             .read(cx)
             .write(format!("{command}\r").into_bytes());
+    }
+
+    /// Sitio que ocupa la grilla, para los tests.
+    #[cfg(test)]
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.layout.map(|layout| layout.bounds).unwrap_or_default()
     }
 
     /// Texto de la pantalla, para los tests.
@@ -815,6 +823,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        cx.emit(TerminalEvent::Pressed);
         let Some(layout) = self.layout else { return };
         let (cell, side) = layout.cell_at(event.position);
         let mods = mods(event.modifiers);

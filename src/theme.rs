@@ -80,6 +80,10 @@ pub fn active() -> Rgb {
     raised(13)
 }
 
+pub fn pressed() -> Rgb {
+    raised(24)
+}
+
 /// Color por defecto para un índice de `Colors`: 0-255 más los nombrados a partir de 256.
 pub fn palette(index: usize) -> Rgb {
     match index {

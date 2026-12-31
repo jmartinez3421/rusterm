@@ -4,23 +4,27 @@ use std::{collections::HashMap, path::Path, rc::Rc, time::Duration};
 
 use alacritty_terminal::tty;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, MouseExitEvent, MouseMoveEvent, ParentElement, Pixels,
-    PromptButton, PromptLevel, Render, ScrollDelta, ScrollEvent, SharedString, Styled,
-    Subscription, SystemNotification, Task, Window, canvas, div, px,
+    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, MouseButton, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, PromptButton, PromptLevel, Render, ScrollDelta,
+    ScrollEvent, SharedString, Styled, Subscription, SystemNotification, Task, Window, canvas, div,
+    px,
 };
 
 use crate::{
     app::{
-        ActivateTab, AddSpace, ChangeSpaceIcon, ChangeTerminalIcon, CloseTerminal, Minimize,
-        NewTerminal, NextSpace, PreviousSpace, Quit, RecolorSpace, RemoveSpace, RenameSpace,
-        RenameTerminal, TogglePin, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
+        ActivateTab, AddSpace, ChangeSpaceIcon, ChangeTerminalIcon, CloseTerminal, FlipSplit,
+        Minimize, NewTerminal, NextPane, NextSpace, PreviousPane, PreviousSpace, Quit,
+        RecolorSpace, RemoveSpace, RenameSpace, RenameTerminal, SeparatePane, SplitDown,
+        SplitRight, TogglePin, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
     },
     config::{Config, Zoom},
+    panes::edge_at,
     sidebar::{
         SIDEBAR_WIDTH,
         icon_picker::{IconPicker, PickerEvent},
         space_mark,
+        split::{Axis, Edge, MAX_PANES, Split},
         store::Store,
         swipe::{Step, Swipe, THRESHOLD},
         workspace::{Section, Space, TabId, Workspace},
@@ -107,6 +111,11 @@ pub struct MainView {
     overlay_timer: Option<Task<()>>,
     /// Hay un aviso de cierre esperando respuesta.
     confirming: bool,
+    /// Dónde caería la terminal que se está arrastrando.
+    drop_target: Option<(TabId, Edge)>,
+    /// Separador que se está moviendo.
+    resizing: Option<usize>,
+    content_bounds: Bounds<Pixels>,
     _activation: Subscription,
 }
 
@@ -151,6 +160,9 @@ impl MainView {
             overlay: Overlay::Hidden,
             overlay_timer: None,
             confirming: false,
+            drop_target: None,
+            resizing: None,
+            content_bounds: Bounds::default(),
             _activation: cx.observe_window_activation(window, |view, window, cx| {
                 view.mark_seen(window);
                 cx.notify();
@@ -209,12 +221,15 @@ impl MainView {
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.workspace.space().active()
-            && !self.terminals.contains_key(&id)
-        {
-            // Una fila restaurada está activa sin haberse encendido aún.
-            self.workspace.activate(id);
-            self.start(id, window, cx);
+        let visible = self.workspace.visible();
+        for id in &visible {
+            if !self.terminals.contains_key(id) {
+                // Una fila restaurada está activa sin haberse encendido aún.
+                if let Some(active) = self.workspace.space().active() {
+                    self.workspace.activate(active);
+                }
+                self.start(*id, window, cx);
+            }
         }
         if self.editing.is_none() && self.picking.is_none() {
             let focus = match self.active_terminal() {
@@ -223,8 +238,13 @@ impl MainView {
             };
             window.focus(&focus, cx);
         }
-        if let Some(view) = self.active_terminal().cloned() {
-            view.update(cx, |view, cx| view.refresh(cx));
+        for id in &visible {
+            if let Some(terminal) = self.terminals.get(id) {
+                terminal
+                    .view
+                    .clone()
+                    .update(cx, |view, cx| view.refresh(cx));
+            }
         }
         self.mark_seen(window);
         self.update_title(window, cx);
@@ -381,6 +401,11 @@ impl MainView {
                     }
                 }
                 TerminalEvent::Exited => main.close_tab(id, window, cx),
+                TerminalEvent::Pressed => {
+                    if main.workspace.space().active() != Some(id) {
+                        main.activate_tab(id, window, cx);
+                    }
+                }
                 TerminalEvent::CommandStarted => main.command_started(id, cx),
                 TerminalEvent::CommandEnded {
                     command,
@@ -541,17 +566,23 @@ impl MainView {
         window.refresh();
     }
 
+    /// Fija o suelta una terminal, junto con las que comparten división con ella.
     pub fn toggle_pin(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let together = self.workspace.space().together(id);
+        let is_session = |id: &TabId| self.workspace.section_of(*id) == Some(Section::Sessions);
         let first_session = self.workspace.space().sessions.first().map(|tab| tab.id);
-        let (section, before) = match self.workspace.section_of(id) {
-            Some(Section::Pins) => (Section::Sessions, first_session),
-            Some(Section::Sessions) => (Section::Pins, None),
-            None => return,
+        let (section, before) = if together.iter().any(is_session) {
+            (Section::Pins, None)
+        } else {
+            (Section::Sessions, first_session)
         };
-        self.move_tab(id, section, before, window, cx);
+        for id in together {
+            self.place_tab(id, section, before, window, cx);
+        }
     }
 
-    /// Lleva una fila a una sección, delante de `before` o al final.
+    /// Lleva una terminal a una sección de la barra, delante de `before` o al final. Si estaba en
+    /// una división, sale de ella.
     pub fn move_tab(
         &mut self,
         id: TabId,
@@ -560,6 +591,23 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.space().split_of(id).is_some() {
+            self.change_workspace(window, cx, |workspace| workspace.separate(id));
+        }
+        self.place_tab(id, section, before, window, cx);
+    }
+
+    fn place_tab(
+        &mut self,
+        id: TabId,
+        section: Section,
+        before: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.section_of(id) == Some(section) && before.is_none() {
+            return self.change_workspace(window, cx, |workspace| workspace.reorder(id, None));
+        }
         let name = self.label(id, cx).to_string();
         let cwd = self
             .terminals
@@ -573,6 +621,111 @@ impl MainView {
             }
             workspace.reorder(id, before);
         });
+    }
+
+    pub fn terminal(&self, id: TabId) -> Option<Entity<TerminalView>> {
+        Some(self.terminals.get(&id)?.view.clone())
+    }
+
+    /// Abre una terminal nueva junto a la activa.
+    fn split(&mut self, edge: Edge, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.workspace.space().active() else {
+            return self.new_terminal(window, cx);
+        };
+        if self.workspace.visible().len() >= MAX_PANES {
+            return window.play_system_bell();
+        }
+        let cwd = self
+            .active_terminal()
+            .and_then(|view| view.read(cx).cwd(cx));
+        self.change_workspace(window, cx, |workspace| {
+            let id = workspace.open(cwd);
+            workspace.join(id, target, edge);
+        });
+    }
+
+    pub fn drop_target(&self) -> Option<(TabId, Edge)> {
+        self.drop_target
+    }
+
+    /// Una terminal arrastrada pasa por la ventana: señala dónde caería en el panel `target`.
+    pub fn drag_over_pane(
+        &mut self,
+        dragged: TabId,
+        target: TabId,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.drop_target;
+        if bounds.contains(&position) {
+            let space = self.workspace.space();
+            // Con dos paneles, mover uno rehace la división: puede cambiar de dirección.
+            let axis = space
+                .split_of(target)
+                .filter(|split| split.panes().len() > 2 || split.position(dragged).is_none())
+                .map(|split| split.axis);
+            self.drop_target = self
+                .workspace
+                .can_join(dragged, target)
+                .then(|| (target, edge_at(position, bounds, axis)));
+        } else if current.is_some_and(|(pane, _)| pane == target) {
+            self.drop_target = None;
+        }
+        if self.drop_target != current {
+            cx.notify();
+        }
+    }
+
+    pub fn drop_on_pane(&mut self, dragged: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((target, edge)) = self.drop_target.take() {
+            self.change_workspace(window, cx, |workspace| {
+                workspace.join(dragged, target, edge);
+            });
+        }
+    }
+
+    pub fn set_content_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.content_bounds = bounds;
+    }
+
+    /// Empieza a mover un separador; con doble clic iguala los paneles.
+    pub fn grab_divider(&mut self, index: usize, clicks: usize, cx: &mut Context<Self>) {
+        if clicks == 2 {
+            self.workspace.change_split(Split::equalize);
+            self.store.save(&self.workspace);
+            cx.notify();
+        } else {
+            self.resizing = Some(index);
+        }
+    }
+
+    /// Mueve el separador agarrado. Devuelve `false` si no hay ninguno.
+    fn drag_divider(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.resizing else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.release_divider();
+            return false;
+        }
+        let bounds = self.content_bounds;
+        let offset = event.position - bounds.origin;
+        self.workspace.change_split(|split| {
+            let at = match split.axis {
+                Axis::Row => offset.x / bounds.size.width,
+                Axis::Column => offset.y / bounds.size.height,
+            };
+            split.resize(index, at);
+        });
+        cx.notify();
+        true
+    }
+
+    fn release_divider(&mut self) {
+        if self.resizing.take().is_some() {
+            self.store.save(&self.workspace);
+        }
     }
 
     pub fn edit(&mut self, target: EditTarget, window: &mut Window, cx: &mut Context<Self>) {
@@ -761,14 +914,30 @@ impl MainView {
         cx.notify();
     }
 
-    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    /// Devuelve `true` si el movimiento es de un separador y no debe llegar a nadie más.
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        if self.drag_divider(event, cx) {
+            return true;
+        }
+        if !cx.has_active_drag() {
+            self.drop_target = None;
+        }
+        self.track_edge(event, cx);
+        false
+    }
+
+    /// Abre y recoge la barra flotante según dónde esté el puntero.
+    fn track_edge(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.workspace.sidebar_visible {
             return;
         }
         let x = event.position.x;
         match self.overlay {
-            // Con un botón pulsado se está seleccionando texto, no buscando la barra.
-            Overlay::Hidden if x <= EDGE_WIDTH && event.pressed_button.is_none() => {
+            // Con un botón pulsado se está seleccionando texto, no buscando la barra, salvo que se
+            // lleve una terminal.
+            Overlay::Hidden
+                if x <= EDGE_WIDTH && (event.pressed_button.is_none() || cx.has_active_drag()) =>
+            {
                 if self.overlay_timer.is_none() {
                     self.overlay_timer = Some(cx.spawn(async move |view, cx| {
                         cx.background_executor().timer(EDGE_DELAY).await;
@@ -830,7 +999,7 @@ impl Render for MainView {
         let pointer = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                let (moved, scrolled) = (view.clone(), view.clone());
+                let (moved, scrolled, released) = (view.clone(), view.clone(), view.clone());
                 window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     if phase.capture()
                         && scrolled.update(cx, |view, cx| view.swiped(event, window, cx))
@@ -839,8 +1008,14 @@ impl Render for MainView {
                     }
                 });
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() && moved.update(cx, |view, cx| view.pointer_moved(event, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase.capture() {
-                        moved.update(cx, |view, cx| view.pointer_moved(event, cx));
+                        released.update(cx, |view, _| view.release_divider());
                     }
                 });
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
@@ -850,6 +1025,13 @@ impl Render for MainView {
                 });
             },
         );
+        let content = self.render_content(cx);
+        // Con varios paneles, cada uno lleva su propio título.
+        let title = if self.workspace.visible().len() > 1 {
+            self.workspace.space().name.clone().into()
+        } else {
+            self.title(cx)
+        };
         let titlebar = div()
             .h(TITLEBAR_HEIGHT)
             .flex_none()
@@ -865,18 +1047,7 @@ impl Render for MainView {
                 (!self.workspace.sidebar_visible)
                     .then(|| space_mark(self.workspace.space(), px(13.), 1.)),
             )
-            .child(div().truncate().child(self.title(cx)));
-        let content = match self.active_terminal() {
-            Some(terminal) => div().flex_1().min_h_0().child(terminal.clone()),
-            None => div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(theme::hsla(theme::MUTED))
-                .child("⌘T abre una terminal"),
-        };
+            .child(div().truncate().child(title));
         let sidebar = self
             .workspace
             .sidebar_visible
@@ -894,6 +1065,28 @@ impl Render for MainView {
             .on_action(cx.listener(|view, _: &CloseTerminal, window, cx| {
                 if let Some(id) = view.workspace.space().active() {
                     view.request_close_tab(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &SplitRight, window, cx| {
+                view.split(Edge::Right, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &SplitDown, window, cx| {
+                view.split(Edge::Bottom, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &NextPane, window, cx| {
+                view.change_workspace(window, cx, |workspace| workspace.cycle_pane(true));
+            }))
+            .on_action(cx.listener(|view, _: &PreviousPane, window, cx| {
+                view.change_workspace(window, cx, |workspace| workspace.cycle_pane(false));
+            }))
+            .on_action(cx.listener(|view, _: &FlipSplit, window, cx| {
+                view.change_workspace(window, cx, |workspace| {
+                    workspace.change_split(|split| split.axis = split.axis.flipped());
+                });
+            }))
+            .on_action(cx.listener(|view, _: &SeparatePane, window, cx| {
+                if let Some(id) = view.workspace.space().active() {
+                    view.change_workspace(window, cx, |workspace| workspace.separate(id));
                 }
             }))
             .on_action(cx.listener(|view, _: &Quit, window, cx| {
@@ -915,12 +1108,13 @@ impl Render for MainView {
                 }
             }))
             .on_action(cx.listener(|view, action: &ActivateTab, window, cx| {
-                let id = view
-                    .workspace
-                    .space()
-                    .tabs()
-                    .nth(action.0)
-                    .map(|tab| tab.id);
+                let space = view.workspace.space();
+                let id = space.rows().get(action.0).map(|row| {
+                    // En una división se vuelve al último panel usado.
+                    space
+                        .split_of(row.leader)
+                        .map_or(row.leader, |split| split.focused)
+                });
                 if let Some(id) = id {
                     view.activate_tab(id, window, cx);
                 }
@@ -977,8 +1171,7 @@ mod tests {
     use std::{fs, path::PathBuf, time::Instant};
 
     use gpui::{
-        EntityInputHandler, Modifiers, MouseButton, Point, TestAppContext, TouchPhase,
-        VisualTestContext, point,
+        EntityInputHandler, Modifiers, TestAppContext, TouchPhase, VisualTestContext, point,
     };
 
     use super::*;
@@ -1641,5 +1834,166 @@ mod tests {
         assert_eq!(describe(12), "12 s");
         assert_eq!(describe(123), "2 min 3 s");
         assert_eq!(describe(3840), "1 h 4 min");
+    }
+
+    fn visible(view: &Entity<MainView>, cx: &mut VisualTestContext) -> Vec<TabId> {
+        view.read_with(cx, |view, _| view.workspace.visible())
+    }
+
+    /// Centro de la grilla de una terminal, desplazado en fracciones de su tamaño.
+    fn inside(
+        view: &Entity<MainView>,
+        cx: &mut VisualTestContext,
+        id: TabId,
+        (x, y): (f32, f32),
+    ) -> Point<Pixels> {
+        let bounds = view.read_with(cx, |view, cx| view.terminals[&id].view.read(cx).bounds());
+        bounds.origin + point(bounds.size.width * x, bounds.size.height * y)
+    }
+
+    fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        let steps = [from + point(px(4.), px(4.)), to - point(px(3.), px(3.)), to];
+        for step in steps {
+            cx.simulate_mouse_move(step, MouseButton::Left, Modifiers::default());
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    }
+
+    /// Centro de una fila sencilla de la barra, contando desde arriba. Sin pines, la primera
+    /// sesión está a 104.
+    fn session_row(index: usize) -> Point<Pixels> {
+        point(px(60.), px(104. + 32. * index as f32))
+    }
+
+    #[gpui::test]
+    fn dragging_a_row_to_the_content_splits_the_window(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("dividir", "", cx);
+        cx.simulate_keystrokes("cmd-t cmd-t");
+        // La 0 a la derecha de la activa, que es la 2.
+        let right = inside(&view, cx, 2, (0.9, 0.5));
+        drag(cx, session_row(0), right);
+        assert_eq!(visible(&view, cx), [2, 0]);
+        assert_eq!(active(&view, cx), Some(0));
+        // Y la 1 arriba no: ya están en fila, así que cae al lado más cercano.
+        let top = inside(&view, cx, 2, (0.2, 0.05));
+        drag(cx, session_row(1), top);
+        assert_eq!(visible(&view, cx), [1, 2, 0]);
+
+        // Los tres se ven, uno al lado de otro.
+        let lefts: Vec<_> = [1, 2, 0]
+            .into_iter()
+            .map(|id| inside(&view, cx, id, (0., 0.)).x)
+            .collect();
+        assert!(lefts[0] < lefts[1] && lefts[1] < lefts[2], "{lefts:?}");
+    }
+
+    #[gpui::test]
+    fn dropping_a_terminal_on_itself_does_nothing(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("soltar-igual", "", cx);
+        let target = inside(&view, cx, 0, (0.9, 0.5));
+        drag(cx, session_row(0), target);
+        assert_eq!(visible(&view, cx), [0]);
+        view.read_with(cx, |view, _| {
+            assert!(view.workspace.space().splits().is_empty())
+        });
+    }
+
+    #[gpui::test]
+    fn panes_take_the_keyboard_when_clicked(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("paneles", "", cx);
+        cx.simulate_keystrokes("cmd-alt-d");
+        assert_eq!(visible(&view, cx), [0, 1]);
+        for id in [0, 1] {
+            wait_until(cx, |cx| {
+                view.read_with(cx, |view, cx| {
+                    view.terminals[&id].view.read(cx).text(cx).contains("listo")
+                })
+            });
+        }
+        let left = inside(&view, cx, 0, (0.5, 0.5));
+        cx.simulate_click(left, Modifiers::default());
+        assert_eq!(active(&view, cx), Some(0));
+        cx.simulate_input("izquierda");
+        cx.simulate_keystrokes("cmd-shift-right");
+        cx.simulate_input("derecha");
+        let text = |id, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| view.terminals[&id].view.read(cx).text(cx))
+        };
+        wait_until(cx, |cx| {
+            text(0, cx).contains("izquierda") && text(1, cx).contains("derecha")
+        });
+        assert!(!text(0, cx).contains("derecha"));
+
+        // Cerrar un panel deja el otro con todo el sitio.
+        cx.simulate_keystrokes("cmd-w");
+        assert_eq!(visible(&view, cx), [0]);
+        cx.simulate_keystrokes("cmd-alt-shift-d");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.workspace.space().splits()[0].axis, Axis::Column);
+        });
+    }
+
+    #[gpui::test]
+    fn dividers_resize_and_equalize(cx: &mut TestAppContext) {
+        let (view, cx, path) = open("separador", "", cx);
+        cx.simulate_keystrokes("cmd-alt-d");
+        let bounds = view.read_with(cx, |view, _| view.content_bounds);
+        let width = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                view.terminals[&0].view.read(cx).bounds().size.width / bounds.size.width
+            })
+        };
+        assert!((0.4..0.5).contains(&width(cx)));
+        let center = bounds.center();
+        drag(
+            cx,
+            center,
+            point(bounds.left() + bounds.size.width * 0.75, center.y),
+        );
+        assert!((0.65..0.75).contains(&width(cx)), "{}", width(cx));
+        assert!(view.read_with(cx, |view, _| view.resizing.is_none()));
+        wait_until(cx, |_| {
+            fs::read_to_string(&path).is_ok_and(|text| text.contains("weights = [0.7"))
+        });
+
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: point(bounds.left() + bounds.size.width * 0.75, center.y),
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        assert!((0.4..0.5).contains(&width(cx)));
+    }
+
+    #[gpui::test]
+    fn a_pane_goes_back_to_the_sidebar(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("separar", "", cx);
+        cx.simulate_keystrokes("cmd-t cmd-alt-d");
+        assert_eq!(visible(&view, cx), [1, 2]);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.workspace.space().rows().len(), 2)
+        });
+        // Se agarra por su cabecera, justo encima de la grilla, y se suelta sobre la primera fila.
+        let header = inside(&view, cx, 2, (0.3, 0.)) - point(px(0.), px(12.));
+        drag(cx, header, session_row(0));
+        assert_eq!(visible(&view, cx), [2]);
+        assert_eq!(rows(&view, cx).1, [2, 0, 1]);
+    }
+
+    #[gpui::test]
+    fn pinning_a_split_pins_every_pane_and_survives_restarting(cx: &mut TestAppContext) {
+        let (view, first, path) = open("fijar-grupo", "", cx);
+        first.simulate_keystrokes("cmd-alt-d cmd-d");
+        assert_eq!(rows(&view, first), (vec![0, 1], vec![]));
+        assert_eq!(visible(&view, first), [0, 1]);
+        first.simulate_keystrokes("cmd-d");
+        assert_eq!(rows(&view, first), (vec![], vec![0, 1]));
+        first.simulate_keystrokes("cmd-d");
+        view.read_with(first, |view, _| view.store.flush());
+
+        let (view, cx) = window(&path, "echo listo; cat", cx);
+        assert_eq!(visible(&view, cx), [0, 1]);
+        view.read_with(cx, |view, _| assert_eq!(view.terminals.len(), 2));
     }
 }

@@ -10,7 +10,10 @@ use anyhow::Context as _;
 use gpui::{App, AppContext};
 use serde::{Deserialize, Serialize};
 
-use super::workspace::{Space, SpaceColor, Tab, Workspace};
+use super::{
+    split::{Axis, Pane, Split},
+    workspace::{Space, SpaceColor, Tab, TabId, Workspace},
+};
 
 #[derive(Serialize, Deserialize)]
 struct StateFile {
@@ -42,6 +45,37 @@ struct SpaceFile {
     pins: Vec<TabFile>,
     #[serde(default, rename = "session", skip_serializing_if = "Vec::is_empty")]
     sessions: Vec<TabFile>,
+    #[serde(default, rename = "split", skip_serializing_if = "Vec::is_empty")]
+    splits: Vec<SplitFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SplitFile {
+    axis: Axis,
+    /// Posiciones de sus filas: primero pines, luego sesiones.
+    tabs: Vec<usize>,
+    #[serde(default)]
+    weights: Vec<f32>,
+}
+
+impl SplitFile {
+    fn save(split: &Split, space: &Space) -> Self {
+        let position = |pane: &Pane| space.tabs().position(|tab| tab.id == pane.tab);
+        Self {
+            axis: split.axis,
+            tabs: split.panes().iter().filter_map(position).collect(),
+            weights: split.panes().iter().map(|pane| pane.weight).collect(),
+        }
+    }
+
+    /// Con identificadores provisionales: los asigna `Workspace::restore_split`.
+    fn load(&self) -> Option<Split> {
+        let panes = self.tabs.iter().enumerate().map(|(index, _)| Pane {
+            tab: index as TabId,
+            weight: self.weights.get(index).copied().unwrap_or(1.),
+        });
+        Split::new(self.axis, panes.collect())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +131,11 @@ fn to_toml(workspace: &Workspace) -> anyhow::Result<String> {
             .iter()
             .map(|tab| TabFile::save(tab, None))
             .collect(),
+        splits: space
+            .splits()
+            .iter()
+            .map(|split| SplitFile::save(split, space))
+            .collect(),
     });
     Ok(toml::to_string(&StateFile {
         current_space: workspace.current(),
@@ -108,9 +147,9 @@ fn to_toml(workspace: &Workspace) -> anyhow::Result<String> {
 
 fn from_toml(text: &str) -> anyhow::Result<Workspace> {
     let file: StateFile = toml::from_str(text)?;
-    let mut active = Vec::new();
+    let mut restored = Vec::new();
     let spaces = file.spaces.into_iter().map(|space| {
-        active.push(space.active);
+        restored.push((space.active, space.splits));
         let mut loaded = Space::new(space.name, space.color);
         loaded.icon = space.icon;
         loaded.pins = space.pins.into_iter().map(TabFile::load).collect();
@@ -119,8 +158,13 @@ fn from_toml(text: &str) -> anyhow::Result<Workspace> {
     });
     let mut workspace = Workspace::new(spaces.collect(), file.current_space, file.sidebar_visible);
     workspace.zoom = if file.zoom.is_finite() { file.zoom } else { 0. };
-    for (index, position) in active.into_iter().enumerate() {
-        if let Some(position) = position {
+    for (index, (active, splits)) in restored.into_iter().enumerate() {
+        for saved in splits {
+            if let Some(split) = saved.load() {
+                workspace.restore_split(index, split, &saved.tabs);
+            }
+        }
+        if let Some(position) = active {
             workspace.restore_active(index, position);
         }
     }
@@ -245,7 +289,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::split::Edge, *};
 
     fn temporary(name: &str) -> PathBuf {
         let directory =
@@ -287,6 +331,37 @@ mod tests {
         assert_eq!(space.active(), Some(space.sessions[0].id));
         assert!(space.tabs().all(|tab| !tab.live));
         assert_eq!(loaded.spaces()[1].active(), None);
+    }
+
+    #[test]
+    fn splits_come_back_with_their_sizes() {
+        let mut workspace = Workspace::default();
+        let first = workspace.open(None);
+        let second = workspace.open(None);
+        workspace.pin(second, "b".into(), None);
+        workspace.join(second, first, Edge::Top);
+        workspace.change_split(|split| split.resize(0, 0.3));
+        let loaded = from_toml(&to_toml(&workspace).unwrap()).unwrap();
+        let space = loaded.space();
+        let (pin, session) = (space.pins[0].id, space.sessions[0].id);
+        assert_eq!(loaded.visible(), [pin, session]);
+        let split = &space.splits()[0];
+        assert_eq!(split.axis, Axis::Column);
+        assert!((split.panes()[0].weight - 0.3).abs() < 0.001);
+    }
+
+    #[test]
+    fn impossible_splits_are_ignored() {
+        for tabs in ["[0]", "[0, 0]", "[0, 9]", "[0, 1, 0, 1, 0]"] {
+            let text = format!(
+                "[[space]]\nname='a'\n[[space.pin]]\nname='x'\n[[space.pin]]\nname='y'\n\
+                 [[space.split]]\naxis='row'\ntabs={tabs}"
+            );
+            assert!(
+                from_toml(&text).unwrap().space().splits().is_empty(),
+                "{tabs}"
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use super::swipe::Step;
+use super::{
+    split::{Edge, MAX_PANES, Pane, Split},
+    swipe::Step,
+};
 
 pub type TabId = u64;
 
@@ -52,7 +55,7 @@ pub struct Tab {
     pub live: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Space {
     pub name: String,
     pub color: SpaceColor,
@@ -60,6 +63,15 @@ pub struct Space {
     pub pins: Vec<Tab>,
     pub sessions: Vec<Tab>,
     active: Option<TabId>,
+    splits: Vec<Split>,
+}
+
+/// Fila de la barra: una terminal, o todas las de una división en el orden de sus paneles.
+pub struct Row<'a> {
+    pub section: Section,
+    /// La que da su sitio a la fila: la primera en la barra.
+    pub leader: TabId,
+    pub tabs: Vec<&'a Tab>,
 }
 
 impl Space {
@@ -78,6 +90,66 @@ impl Space {
     /// Filas en el orden en que se ven.
     pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
         self.pins.iter().chain(&self.sessions)
+    }
+
+    pub fn splits(&self) -> &[Split] {
+        &self.splits
+    }
+
+    pub fn split_of(&self, id: TabId) -> Option<&Split> {
+        self.splits
+            .iter()
+            .find(|split| split.position(id).is_some())
+    }
+
+    fn split_of_mut(&mut self, id: TabId) -> Option<&mut Split> {
+        self.splits
+            .iter_mut()
+            .find(|split| split.position(id).is_some())
+    }
+
+    /// Terminales que se ven a la vez que `id`, ella incluida.
+    pub fn together(&self, id: TabId) -> Vec<TabId> {
+        match self.split_of(id) {
+            Some(split) => split.panes().iter().map(|pane| pane.tab).collect(),
+            None => vec![id],
+        }
+    }
+
+    /// Filas en el orden en que se ven, con cada división una sola vez.
+    pub fn rows(&self) -> Vec<Row<'_>> {
+        let mut rows: Vec<Row> = Vec::new();
+        let sections = [
+            (Section::Pins, &self.pins),
+            (Section::Sessions, &self.sessions),
+        ];
+        for (section, tab) in sections
+            .into_iter()
+            .flat_map(|(section, tabs)| tabs.iter().map(move |tab| (section, tab)))
+        {
+            if rows
+                .iter()
+                .any(|row| row.tabs.iter().any(|it| it.id == tab.id))
+            {
+                continue;
+            }
+            let ids = self.together(tab.id);
+            rows.push(Row {
+                section,
+                leader: tab.id,
+                tabs: ids
+                    .iter()
+                    .filter_map(|id| self.tabs().find(|tab| tab.id == *id))
+                    .collect(),
+            });
+        }
+        rows
+    }
+
+    /// Saca una terminal de su división.
+    fn detach(&mut self, id: TabId) {
+        self.splits
+            .retain_mut(|split| split.position(id).is_none() || split.remove(id));
     }
 
     fn section_mut(&mut self, section: Section) -> &mut Vec<Tab> {
@@ -217,13 +289,20 @@ impl Workspace {
         id
     }
 
-    /// Activa una fila del Espacio actual; un pin apagado pasa a estar vivo.
+    /// Activa una terminal del Espacio actual. Se encienden ella y las que se ven a su lado.
     pub fn activate(&mut self, id: TabId) -> bool {
         let space = self.space_mut();
-        let Some((section, index)) = space.locate(id) else {
+        if space.locate(id).is_none() {
             return false;
-        };
-        space.section_mut(section)[index].live = true;
+        }
+        for id in space.together(id) {
+            if let Some((section, index)) = space.locate(id) {
+                space.section_mut(section)[index].live = true;
+            }
+        }
+        if let Some(split) = space.split_of_mut(id) {
+            split.focused = id;
+        }
         space.active = Some(id);
         true
     }
@@ -234,7 +313,14 @@ impl Workspace {
             let Some((section, index)) = space.locate(id) else {
                 continue;
             };
-            let next = space.neighbour(id);
+            // Al cerrar un panel se sigue en la misma división.
+            let panes = space.together(id);
+            let beside = panes.iter().position(|pane| *pane == id).and_then(|index| {
+                let previous = index.checked_sub(1).and_then(|index| panes.get(index));
+                panes.get(index + 1).or(previous).copied()
+            });
+            let next = beside.or_else(|| space.neighbour(id));
+            space.detach(id);
             match section {
                 Section::Pins => space.pins[index].live = false,
                 Section::Sessions => {
@@ -268,6 +354,8 @@ impl Workspace {
             let tab = space.pins.remove(index);
             if tab.live {
                 space.sessions.insert(0, tab);
+            } else {
+                space.detach(id);
             }
         }
     }
@@ -291,7 +379,90 @@ impl Workspace {
 
     /// Terminales que se están viendo.
     pub fn visible(&self) -> Vec<TabId> {
-        self.space().active().into_iter().collect()
+        let space = self.space();
+        space
+            .active()
+            .map(|id| space.together(id))
+            .unwrap_or_default()
+    }
+
+    /// Se puede colocar `id` junto a `target`: caben, y no son la misma.
+    pub fn can_join(&self, id: TabId, target: TabId) -> bool {
+        let together = self.space().together(target);
+        id != target
+            && self.space().locate(id).is_some()
+            && self.space().locate(target).is_some()
+            && (together.contains(&id) || together.len() < MAX_PANES)
+    }
+
+    /// Coloca `id` al lado de `target` y la activa. Cada una sigue en su sección.
+    pub fn join(&mut self, id: TabId, target: TabId, edge: Edge) -> bool {
+        if !self.can_join(id, target) {
+            return false;
+        }
+        let space = self.space_mut();
+        space.detach(id);
+        match space.split_of_mut(target) {
+            Some(split) => split.insert(id, target, edge),
+            None => {
+                let alone = Pane {
+                    tab: target,
+                    weight: 1.,
+                };
+                // Un panel solo no es una división válida: se crea ya con los dos.
+                let both = vec![alone, Pane { tab: id, ..alone }];
+                if let Some(mut split) = Split::new(edge.axis(), both) {
+                    split.remove(id);
+                    split.insert(id, target, edge);
+                    space.splits.push(split);
+                }
+            }
+        }
+        self.activate(id)
+    }
+
+    /// Saca una terminal de su división y se queda con ella a la vista.
+    pub fn separate(&mut self, id: TabId) {
+        self.space_mut().detach(id);
+        self.activate(id);
+    }
+
+    /// Cambia la división actual, si hay.
+    pub fn change_split(&mut self, change: impl FnOnce(&mut Split)) {
+        let space = self.space_mut();
+        if let Some(split) = space.active.and_then(|id| space.split_of_mut(id)) {
+            change(split);
+        }
+    }
+
+    /// Pasa el teclado al panel de al lado, dando la vuelta en los extremos.
+    pub fn cycle_pane(&mut self, forward: bool) {
+        let panes = self.visible();
+        let position = panes
+            .iter()
+            .position(|id| Some(*id) == self.space().active());
+        if let Some(position) = position {
+            let step = if forward { 1 } else { panes.len() - 1 };
+            self.activate(panes[(position + step) % panes.len()]);
+        }
+    }
+
+    /// Rehace una división guardada, con las posiciones de sus filas.
+    pub fn restore_split(&mut self, space: usize, mut split: Split, positions: &[usize]) {
+        let Some(space) = self.spaces.get_mut(space) else {
+            return;
+        };
+        let ids: Vec<TabId> = positions
+            .iter()
+            .filter_map(|position| Some(space.tabs().nth(*position)?.id))
+            .collect();
+        let repeated = |(index, id): (usize, &TabId)| ids[..index].contains(id);
+        let valid = ids.len() == split.panes().len()
+            && !ids.iter().enumerate().any(repeated)
+            && ids.iter().all(|id| space.split_of(*id).is_none());
+        if valid && split.assign(&ids) {
+            space.splits.push(split);
+        }
     }
 
     /// Espacio en el que está una fila.
@@ -543,5 +714,96 @@ mod tests {
         workspace.add_space();
         assert_eq!(workspace.current(), 2);
         assert_eq!(workspace.space().color, SpaceColor::Purple);
+    }
+
+    fn row_ids(workspace: &Workspace) -> Vec<Vec<TabId>> {
+        let rows = workspace.space().rows();
+        rows.iter()
+            .map(|row| row.tabs.iter().map(|tab| tab.id).collect())
+            .collect()
+    }
+
+    #[test]
+    fn joining_groups_rows_where_the_first_one_is() {
+        let mut workspace = workspace();
+        assert!(workspace.join(3, 0, Edge::Left));
+        assert_eq!(workspace.visible(), [3, 0]);
+        assert_eq!(workspace.space().active(), Some(3));
+        assert!(workspace.tab(0).unwrap().live, "se enciende al verse");
+        assert_eq!(row_ids(&workspace), [vec![3, 0], vec![1], vec![2]]);
+        assert_eq!(workspace.space().rows()[0].leader, 0);
+        // Cada una sigue en su sección.
+        assert_eq!(workspace.section_of(3), Some(Section::Sessions));
+
+        assert!(!workspace.join(3, 3, Edge::Left));
+        assert!(!workspace.join(99, 0, Edge::Left));
+    }
+
+    #[test]
+    fn a_split_has_room_for_four() {
+        let mut workspace = workspace();
+        let extra = [workspace.open(None), workspace.open(None)];
+        for id in [2, 3, extra[0]] {
+            assert!(workspace.join(id, 0, Edge::Right));
+        }
+        assert_eq!(workspace.visible(), [0, extra[0], 3, 2]);
+        assert!(!workspace.can_join(extra[1], 0));
+        // Dentro del grupo se puede seguir recolocando.
+        assert!(workspace.join(2, 0, Edge::Left));
+        assert_eq!(workspace.visible(), [2, 0, extra[0], 3]);
+    }
+
+    #[test]
+    fn two_panes_can_change_direction() {
+        let mut workspace = workspace();
+        workspace.join(3, 2, Edge::Right);
+        assert!(workspace.join(3, 2, Edge::Top));
+        assert_eq!(workspace.visible(), [3, 2]);
+        assert_eq!(workspace.space().splits().len(), 1);
+        assert_eq!(workspace.space().splits()[0].axis, Edge::Top.axis());
+    }
+
+    #[test]
+    fn closing_and_separating_panes() {
+        let mut workspace = workspace();
+        workspace.join(3, 2, Edge::Right);
+        workspace.join(1, 3, Edge::Right);
+        assert_eq!(workspace.visible(), [2, 3, 1]);
+        workspace.close(3);
+        // El pin 1 sigue ahí; el teclado pasa al panel siguiente.
+        assert_eq!(workspace.visible(), [2, 1]);
+        workspace.activate(1);
+        workspace.close(1);
+        assert_eq!(workspace.space().active(), Some(2));
+        assert!(workspace.space().splits().is_empty());
+
+        workspace.join(0, 2, Edge::Left);
+        workspace.separate(2);
+        assert_eq!(workspace.visible(), [2]);
+        assert_eq!(row_ids(&workspace), [vec![0], vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn moving_to_another_split_leaves_the_first() {
+        let mut workspace = workspace();
+        workspace.join(3, 2, Edge::Right);
+        workspace.join(1, 0, Edge::Right);
+        workspace.join(3, 0, Edge::Right);
+        assert_eq!(workspace.visible(), [0, 3, 1]);
+        assert_eq!(workspace.space().splits().len(), 1);
+    }
+
+    #[test]
+    fn the_keyboard_cycles_through_the_panes() {
+        let mut workspace = workspace();
+        workspace.join(3, 2, Edge::Right);
+        workspace.cycle_pane(true);
+        assert_eq!(workspace.space().active(), Some(2));
+        workspace.cycle_pane(false);
+        assert_eq!(workspace.space().active(), Some(3));
+        assert_eq!(workspace.space().splits()[0].focused, 3);
+        workspace.separate(3);
+        workspace.cycle_pane(true);
+        assert_eq!(workspace.space().active(), Some(3));
     }
 }

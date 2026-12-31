@@ -11,7 +11,7 @@ use gpui::{
 use super::{
     icon,
     swipe::Step,
-    workspace::{Section, Space, SpaceColor, Tab, TabId},
+    workspace::{Row, Section, Space, SpaceColor, Tab, TabId},
 };
 use crate::{
     main_view::{EditTarget, MainView, Status},
@@ -22,9 +22,9 @@ pub const SIDEBAR_WIDTH: Pixels = px(220.);
 
 /// Fila que se está arrastrando. También es lo que se pinta bajo el puntero.
 #[derive(Clone)]
-struct DraggedTab {
-    id: TabId,
-    label: SharedString,
+pub struct DraggedTab {
+    pub id: TabId,
+    pub label: SharedString,
 }
 
 impl Render for DraggedTab {
@@ -42,7 +42,7 @@ impl Render for DraggedTab {
     }
 }
 
-fn space_color(color: SpaceColor) -> gpui::Hsla {
+pub fn space_color(color: SpaceColor) -> gpui::Hsla {
     let index = match color {
         SpaceColor::Red => 1,
         SpaceColor::Green => 2,
@@ -128,11 +128,12 @@ impl MainView {
                 }
             }));
 
-        let pins = space.pins.iter().map(|tab| self.render_row(tab, true, cx));
-        let sessions = space
-            .sessions
-            .iter()
-            .map(|tab| self.render_row(tab, false, cx));
+        let (pins, sessions): (Vec<_>, Vec<_>) = space
+            .rows()
+            .into_iter()
+            .partition(|row| row.section == Section::Pins);
+        let pins = pins.iter().map(|row| self.render_row(row, cx));
+        let sessions = sessions.iter().map(|row| self.render_row(row, cx));
         let divider = div()
             .mx(px(10.))
             .my(px(6.))
@@ -203,7 +204,83 @@ impl MainView {
             .into_any_element()
     }
 
-    fn render_row(&self, tab: &Tab, pinned: bool, cx: &Context<Self>) -> AnyElement {
+    fn render_row(&self, row: &Row, cx: &Context<Self>) -> AnyElement {
+        match &row.tabs[..] {
+            [tab] => self.render_tab(tab, row.section == Section::Pins, cx),
+            _ => self.render_group(row, cx),
+        }
+    }
+
+    /// División: una fila con una ficha por panel, en el mismo orden.
+    fn render_group(&self, row: &Row, cx: &Context<Self>) -> AnyElement {
+        let active = self.workspace().space().active();
+        let shown = row.tabs.iter().any(|tab| Some(tab.id) == active);
+        let (section, leader) = (row.section, row.leader);
+        let chips = row.tabs.iter().map(|tab| {
+            let id = tab.id;
+            let chip = div()
+                .id(row_id("tab", id))
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .text_color(theme::hsla(if tab.live {
+                    theme::FOREGROUND
+                } else {
+                    theme::MUTED
+                }));
+            let chip = if active == Some(id) {
+                chip.bg(theme::hsla(theme::pressed()))
+            } else {
+                chip.hover(|style| style.bg(theme::hsla(theme::hover())))
+            };
+            if let Some(editor) = self.editor_for(EditTarget::Tab(id)) {
+                return chip.child(editor).into_any_element();
+            }
+            let label = self.label(id, cx);
+            // Con tres o más no caben los nombres: solo el de la activa.
+            let named = row.tabs.len() == 2 || active == Some(id);
+            let text = named.then(|| div().flex_1().min_w_0().truncate().child(label.clone()));
+            let chip = chip
+                .children(self.tab_icon(id, px(14.)))
+                .children(text)
+                .children(status_mark(self.status(id), self.workspace().space()));
+            let chip = if named { chip } else { chip.justify_center() };
+            with_tab_events(chip, DraggedTab { id, label }, section, leader, cx).into_any_element()
+        });
+        div()
+            .h(px(32.))
+            .flex_none()
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(theme::hsla(if shown {
+                theme::active()
+            } else {
+                theme::hover()
+            }))
+            .children(chips)
+            .into_any_element()
+    }
+
+    /// Icono de una terminal, teñido con el color del Espacio si es propio.
+    pub fn tab_icon(&self, id: TabId, size: Pixels) -> Option<AnyElement> {
+        let tab = self.workspace().tab(id)?;
+        let tint = if tab.live && tab.icon.is_some() {
+            space_color(self.workspace().space().color)
+        } else {
+            theme::hsla(theme::MUTED)
+        };
+        icon::render(tab.icon.as_deref(), size, tint)
+            .or_else(|| icon::render(Some("terminal"), size, tint))
+    }
+
+    fn render_tab(&self, tab: &Tab, pinned: bool, cx: &Context<Self>) -> AnyElement {
         let id = tab.id;
         let active = self.workspace().space().active() == Some(id);
         let label = self.label(id, cx);
@@ -260,13 +337,6 @@ impl MainView {
                 view.request_close_tab(id, window, cx);
             }))
         });
-        let tint = if tab.live && tab.icon.is_some() {
-            space_color(self.workspace().space().color)
-        } else {
-            theme::hsla(theme::MUTED)
-        };
-        let icon = icon::render(tab.icon.as_deref(), px(14.), tint)
-            .or_else(|| icon::render(Some("terminal"), px(14.), tint));
         let icon = div()
             .id(row_id("icon", id))
             .size(px(16.))
@@ -274,7 +344,7 @@ impl MainView {
             .flex()
             .items_center()
             .justify_center()
-            .children(icon)
+            .children(self.tab_icon(id, px(14.)))
             // En una fila sin activar, el clic la activa como en el resto de la fila.
             .on_click(cx.listener(move |view, _, window, cx| {
                 if active {
@@ -287,7 +357,13 @@ impl MainView {
             id,
             label: label.clone(),
         };
-        row.child(icon)
+        let section = if pinned {
+            Section::Pins
+        } else {
+            Section::Sessions
+        };
+        let row = row
+            .child(icon)
             .child(div().flex_1().min_w_0().truncate().child(label))
             // Ocupa el sitio de los botones, que lo sustituyen al pasar el ratón.
             .children(status.map(|mark| {
@@ -298,28 +374,8 @@ impl MainView {
                     .child(mark)
             }))
             .child(pin)
-            .children(close)
-            .on_click(
-                cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                    if event.click_count() == 2 {
-                        view.edit(EditTarget::Tab(id), window, cx);
-                    } else {
-                        view.activate_tab(id, window, cx);
-                    }
-                }),
-            )
-            .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
-            .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::hsla(theme::SELECTION)))
-            .on_drop(cx.listener(move |view, dragged: &DraggedTab, window, cx| {
-                cx.stop_propagation();
-                let section = if pinned {
-                    Section::Pins
-                } else {
-                    Section::Sessions
-                };
-                view.move_tab(dragged.id, section, Some(id), window, cx);
-            }))
-            .into_any_element()
+            .children(close);
+        with_tab_events(row, dragged, section, id, cx).into_any_element()
     }
 
     fn render_spaces(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -359,6 +415,37 @@ impl MainView {
             .py(px(8.))
             .children(dots)
     }
+}
+
+/// Clic, doble clic y arrastre, iguales en una fila y en una ficha. Lo que se suelta encima se
+/// coloca delante de `leader`.
+fn with_tab_events(
+    element: gpui::Stateful<gpui::Div>,
+    dragged: DraggedTab,
+    section: Section,
+    leader: TabId,
+    cx: &Context<MainView>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = dragged.id;
+    element
+        .on_click(
+            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                if event.click_count() == 2 {
+                    view.edit(EditTarget::Tab(id), window, cx);
+                } else {
+                    view.activate_tab(id, window, cx);
+                }
+            }),
+        )
+        .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
+        .drag_over::<DraggedTab>(|style, _, _, _| style.bg(theme::hsla(theme::SELECTION)))
+        .on_drop(cx.listener(move |view, dragged: &DraggedTab, window, cx| {
+            cx.stop_propagation();
+            // Soltar una terminal sobre sí misma no es moverla.
+            if dragged.id != id {
+                view.move_tab(dragged.id, section, Some(leader), window, cx);
+            }
+        }))
 }
 
 fn drop_zone(section: Section, cx: &Context<MainView>) -> gpui::Div {

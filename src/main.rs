@@ -3,6 +3,7 @@ mod autocomplete;
 mod config;
 mod links;
 mod main_view;
+mod panes;
 mod sidebar;
 mod terminal;
 mod text_field;

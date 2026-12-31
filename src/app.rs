@@ -36,6 +36,12 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        SplitRight,
+        SplitDown,
+        NextPane,
+        PreviousPane,
+        FlipSplit,
+        SeparatePane,
         NewTerminal,
         CloseTerminal,
         RenameTerminal,
@@ -126,6 +132,15 @@ pub fn run() {
                     MenuItem::separator(),
                     MenuItem::action("Cerrar", CloseTerminal),
                 ]),
+                Menu::new("Paneles").items([
+                    MenuItem::action("Dividir a la derecha", SplitRight),
+                    MenuItem::action("Dividir hacia abajo", SplitDown),
+                    MenuItem::separator(),
+                    MenuItem::action("Panel siguiente", NextPane),
+                    MenuItem::action("Panel anterior", PreviousPane),
+                    MenuItem::action("Cambiar entre fila y columna", FlipSplit),
+                    MenuItem::action("Separar este panel", SeparatePane),
+                ]),
                 Menu::new("Espacio").items([
                     MenuItem::action("Nuevo Espacio", AddSpace),
                     MenuItem::action("Renombrar", RenameSpace),
@@ -186,7 +201,7 @@ pub fn run() {
 }
 
 /// Atajos que se pueden cambiar en `[keys]` de `config.toml`.
-pub const SHORTCUTS: [(&str, &str); 10] = [
+pub const SHORTCUTS: [(&str, &str); 14] = [
     ("new_terminal", "cmd-t"),
     ("close_terminal", "cmd-w"),
     ("rename_terminal", "cmd-r"),
@@ -195,6 +210,10 @@ pub const SHORTCUTS: [(&str, &str); 10] = [
     ("find_newer", "cmd-shift-g"),
     ("toggle_pin", "cmd-d"),
     ("toggle_sidebar", "cmd-s"),
+    ("split_right", "cmd-alt-d"),
+    ("split_down", "cmd-alt-shift-d"),
+    ("next_pane", "cmd-shift-right"),
+    ("previous_pane", "cmd-shift-left"),
     ("next_space", "cmd-alt-right"),
     ("previous_space", "cmd-alt-left"),
 ];
@@ -209,6 +228,10 @@ fn shortcut_action(name: &str) -> Option<Box<dyn Action>> {
         "find_newer" => Box::new(FindNewer),
         "toggle_pin" => Box::new(TogglePin),
         "toggle_sidebar" => Box::new(ToggleSidebar),
+        "split_right" => Box::new(SplitRight),
+        "split_down" => Box::new(SplitDown),
+        "next_pane" => Box::new(NextPane),
+        "previous_pane" => Box::new(PreviousPane),
         "next_space" => Box::new(NextSpace),
         "previous_space" => Box::new(PreviousSpace),
         _ => return None,
