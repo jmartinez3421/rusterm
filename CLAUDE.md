@@ -37,6 +37,7 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **Las notificaciones de macOS solo salen de un `.app`**: con `cargo run`, gpui las descarta sin error.
 - **Las teclas que un campo de texto no usa suben hasta el terminal** que lo contiene. `TerminalView::on_key_down` comprueba que el foco es suyo.
 - **Un número de línea no identifica nada a la larga:** con el historial lleno, `history_size` ya no crece aunque el texto se desplace. `commands.rs` marca las propias celdas con un bit libre de `Flags`.
+- **`zsh` vuelve a pintar el prompt** con `Ctrl+L` o al cambiar el tamaño, y borra las marcas de sus celdas. Por eso `zshenv.zsh` mete OSC 133 A y B dentro de `PS1`, además de emitir A en `precmd`. Las filas en blanco entre órdenes también las escribe ese script: son filas reales de la grilla.
 - **Compilar en macOS** necesita Xcode con el compilador `metal`. Desde Xcode 26 se instala aparte: `xcodebuild -downloadComponent MetalToolchain`. Sin él: `--features runtime-shaders` (compila los shaders al arrancar).
 
 ## Arquitectura
@@ -46,6 +47,7 @@ src/
   main.rs            arranque
   app.rs             ventana, acciones globales, atajos, menús
   main_view.rs       raíz: modelo + terminales vivas, barra flotante, estado y cierre
+  opening.rs         ejecutables y carpetas que macOS pide abrir -> terminal nueva
   panes.rs           contenido: paneles, separadores y dónde soltar una terminal
   text_field.rs      campo de una línea, para renombrar y buscar
   theme.rs           paleta ANSI y colores de UI
@@ -53,7 +55,7 @@ src/
     pty_session.rs   Entity de sesión: Term + PTY + ciclo de vida
     pty_loop.rs      hilo de E/S del PTY
     osc.rs           escáner de OSC 7 / 133 (puro)
-    commands.rs      dónde empieza y acaba cada orden, marcado en las celdas
+    commands.rs      dónde empieza y acaba cada orden, marcado en las celdas; saltos y orden fija
     search.rs        búsqueda en la grilla y el historial, por trozos
     snapshot.rs      Grid -> filas y runs pintables (puro)
     terminal_view.rs foco, eventos, IME

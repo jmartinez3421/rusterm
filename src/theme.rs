@@ -62,13 +62,28 @@ pub fn background() -> Rgb {
 
 /// Fondo aclarado hacia el color del texto, para que la interfaz siga al fondo elegido.
 fn raised(percent: u16) -> Rgb {
-    let (from, to) = (background(), FOREGROUND);
+    raise(background(), percent)
+}
+
+/// `from` aclarado hacia el color del texto.
+fn raise(from: Rgb, percent: u16) -> Rgb {
+    let to = FOREGROUND;
     let mix = |a: u8, b: u8| ((a as u16 * (100 - percent) + b as u16 * percent) / 100) as u8;
     Rgb {
         r: mix(from.r, to.r),
         g: mix(from.g, to.g),
         b: mix(from.b, to.b),
     }
+}
+
+/// Franja de lo que se escribe, sobre el fondo del terminal, que un programa puede cambiar.
+pub fn prompt(background: Rgb) -> Rgb {
+    raise(background, 6)
+}
+
+/// Línea entre una orden y la anterior.
+pub fn divider(background: Rgb) -> Rgb {
+    raise(background, 22)
 }
 
 pub fn sidebar() -> Rgb {

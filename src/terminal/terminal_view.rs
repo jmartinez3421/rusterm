@@ -16,16 +16,16 @@ use alacritty_terminal::{
     tty,
 };
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
+    App, AppContext, Bounds, ClipboardItem, Context, Div, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, PromptLevel, Render, ScrollEvent, Size,
+    ParentElement, Pixels, Point, PromptLevel, Render, ScrollEvent, Size, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Task, TouchPhase, UTF16Selection, Window,
     div, px,
 };
 
 use super::{
-    commands::{commands, nth_command, output},
+    commands::{commands, nth_command, output, step, sticky},
     input::{self, Mods, ScrollAction},
     pty_session::{PtySession, SessionEvent},
     search::{Match, Searcher},
@@ -43,6 +43,9 @@ use crate::{
     text_field::{FieldEvent, TextField},
     theme,
 };
+
+/// Espacio a los lados de la grilla.
+pub(super) const MARGIN: Pixels = px(10.);
 
 /// Geometría de la grilla en la ventana.
 #[derive(Clone, Copy, Debug)]
@@ -160,6 +163,8 @@ pub struct TerminalView {
     /// Orden elegida, contando desde la última: así sigue siendo la misma aunque se recorte el
     /// historial.
     selected_command: Option<usize>,
+    /// Se ha ejecutado alguna orden, así que hay entre qué moverse.
+    has_commands: bool,
     _subscriptions: [Subscription; 3],
 }
 
@@ -218,6 +223,7 @@ impl TerminalView {
             link_task: None,
             search: None,
             selected_command: None,
+            has_commands: false,
             _subscriptions: subscriptions,
         }
     }
@@ -304,6 +310,7 @@ impl TerminalView {
             SessionEvent::LineChanged => self.update_input(cx),
             SessionEvent::CommandStarted(command) => {
                 self.selected_command = None;
+                self.has_commands = true;
                 self.command_started = Some(cx.background_executor().now());
                 cx.emit(TerminalEvent::CommandStarted);
                 let command = command.clone().or_else(|| self.suggestion.input.clone());
@@ -675,7 +682,9 @@ impl TerminalView {
         let (history, lines) = (term.history_size() as i64, term.screen_lines() as i64);
         let offset = term.grid().display_offset() as i64;
         let line = found.start.0 - history;
-        if (-offset..lines - offset).contains(&line) {
+        // Bajo la orden fija tampoco se ve.
+        let covered = sticky(&term).map_or(0, |it| i64::from(it.last - it.first + 1));
+        if (covered - offset..lines - offset).contains(&line) {
             return;
         }
         let wanted = (lines / 2 - line).clamp(0, history);
@@ -688,18 +697,6 @@ impl TerminalView {
             Some(current) => format!("{}/{}", current + 1, search.matches.len()),
             None if search.field.read(cx).text().is_empty() => String::new(),
             None => "Nada".to_owned(),
-        };
-        let button = |id: &'static str, name: &'static str| {
-            div()
-                .id(id)
-                .size(px(20.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .hover(|style| style.bg(theme::hsla(theme::active())))
-                .child(icon::control(name, px(13.), theme::hsla(theme::MUTED)))
         };
         let bar = div()
             .w(px(280.))
@@ -749,6 +746,54 @@ impl TerminalView {
                 .justify_end()
                 .child(bar),
         )
+    }
+
+    /// Flechas para ir de una orden a otra. La búsqueda ocupa su sitio.
+    fn render_steps(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("steps")
+            .absolute()
+            .top(px(4.))
+            .right(px(12.))
+            .occlude()
+            .flex()
+            .p(px(2.))
+            .rounded(px(6.))
+            .bg(theme::hsla(theme::hover()))
+            .opacity(0.6)
+            .hover(|style| style.opacity(1.))
+            .child(
+                button("previous-command", "chevron-up").on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.step_command(true, window, cx);
+                    },
+                )),
+            )
+            .child(button("next-command", "chevron-down").on_click(cx.listener(
+                |view, _, window, cx| {
+                    view.step_command(false, window, cx);
+                },
+            )))
+    }
+
+    fn render_to_end(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .bottom(px(10.))
+            .right(px(12.))
+            .occlude()
+            .p(px(3.))
+            .rounded(px(8.))
+            .shadow_lg()
+            .border_1()
+            .border_color(theme::hsla(theme::active()))
+            .bg(theme::hsla(theme::hover()))
+            .child(button("to-end", "arrow-down-to-line").on_click(cx.listener(
+                |view, _, _, cx| {
+                    view.selected_command = None;
+                    view.scroll(Scroll::Bottom, cx);
+                },
+            )))
     }
 
     fn mode(&self, cx: &App) -> TermMode {
@@ -827,7 +872,7 @@ impl TerminalView {
     }
 
     /// Elige la orden anterior o la siguiente y la lleva a la vista. Después de la última vuelve
-    /// al final.
+    /// al final. Si se ha subido a mano, cuenta desde lo que se ve.
     fn step_command(&mut self, older: bool, window: &Window, cx: &mut Context<Self>) {
         let mut term = self.session.read(cx).term().lock();
         let commands = commands(&term);
@@ -835,17 +880,15 @@ impl TerminalView {
             drop(term);
             return window.play_system_bell();
         }
-        self.selected_command = match (self.selected_command, older) {
-            (None, true) => Some(0),
-            (Some(back), true) => Some((back + 1).min(commands.len() - 1)),
-            (Some(back), false) => back.checked_sub(1),
-            (None, false) => None,
-        };
+        let (offset, lines) = (
+            term.grid().display_offset() as i32,
+            term.screen_lines() as i32,
+        );
+        self.selected_command = step(&commands, self.selected_command, older, offset, lines);
         match self.selected_command {
             Some(back) => {
                 let prompt = commands[commands.len() - 1 - back].prompt;
-                let offset = term.grid().display_offset() as i32;
-                if !(-offset..term.screen_lines() as i32 - offset).contains(&prompt) {
+                if !(-offset..lines - offset).contains(&prompt) {
                     let wanted = (-prompt).clamp(0, term.history_size() as i32);
                     term.scroll_display(Scroll::Delta(wanted - offset));
                 }
@@ -896,6 +939,19 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Va al principio de la orden fija arriba, si es eso lo que se ve en la fila.
+    fn open_sticky(&mut self, row: usize, cx: &mut Context<Self>) -> bool {
+        let mut term = self.session.read(cx).term().lock();
+        let Some(sticky) = sticky(&term).filter(|it| (row as i32) <= it.last - it.first) else {
+            return false;
+        };
+        let offset = term.grid().display_offset() as i32;
+        term.scroll_display(Scroll::Delta(-sticky.prompt - offset));
+        drop(term);
+        cx.notify();
+        true
+    }
+
     pub(super) fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -908,6 +964,9 @@ impl TerminalView {
         let (cell, side) = layout.cell_at(event.position);
         let mods = mods(event.modifiers);
 
+        if event.button == MouseButton::Left && self.open_sticky(cell.line, cx) {
+            return;
+        }
         if mods.cmd && event.button == MouseButton::Left {
             return self.open_link(event.position, window, cx);
         }
@@ -1054,6 +1113,21 @@ impl TerminalView {
     }
 }
 
+/// Botón pequeño de los que flotan sobre la terminal.
+fn button(id: &'static str, name: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(|| id.to_owned())
+        .size(px(20.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .hover(|style| style.bg(theme::hsla(theme::active())))
+        .child(icon::control(name, px(13.), theme::hsla(theme::MUTED)))
+}
+
 /// Nombre corto de una carpeta, para usarlo de título.
 pub fn folder_name(path: &Path) -> String {
     if std::env::var_os("HOME").is_some_and(|home| path.as_os_str() == home) {
@@ -1173,7 +1247,13 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = div().size_full().px(px(10.)).pb(px(6.));
+        let (full_screen, scrolled) = {
+            let term = self.session.read(cx).term().lock();
+            let full_screen = term.mode().contains(TermMode::ALT_SCREEN);
+            (full_screen, term.grid().display_offset() > 0)
+        };
+        let steps = self.has_commands && !full_screen && self.search.is_none();
+        let content = div().size_full().px(MARGIN).pb(px(6.));
         let content = match &self.error {
             Some(error) => content
                 .text_size(px(13.))
@@ -1208,6 +1288,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(|view, _: &FindNewer, _, cx| view.step_match(true, cx)))
             .child(content)
             .children(self.render_search(cx))
+            .children(steps.then(|| self.render_steps(cx)))
+            .children(scrolled.then(|| self.render_to_end(cx)))
     }
 }
 
@@ -1215,7 +1297,10 @@ impl Render for TerminalView {
 mod tests {
     use gpui::{KeyBinding, ScrollDelta, TestAppContext, VisualTestContext, point, size};
 
-    use super::{super::pty_session::install_integration, *};
+    use super::{
+        super::{commands::prompts, pty_session::install_integration},
+        *,
+    };
 
     fn layout(width: f32, height: f32) -> GridLayout {
         let bounds = Bounds::new(point(px(10.), px(40.)), size(px(width), px(height)));
@@ -1781,5 +1866,113 @@ mod tests {
         assert!(screen(&view, cx).contains("tres"));
         cx.simulate_keystrokes("cmd-up escape");
         view.read_with(cx, |view, _| assert_eq!(view.selected_command, None));
+    }
+
+    #[track_caller]
+    fn click(cx: &mut VisualTestContext, button: &'static str) {
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds(button).expect(button);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn buttons_walk_the_commands_and_return_to_the_end(cx: &mut TestAppContext) {
+        let (view, cx) = open_zsh("botones", cx);
+        assert!(cx.debug_bounds("previous-command").is_none());
+        for (command, last) in [
+            ("seq -f 'n%g.' 1 200", "n200."),
+            ("seq -f 'm%g.' 1 200", "m200."),
+        ] {
+            cx.simulate_input(command);
+            wait_for_input(&view, cx, command);
+            cx.simulate_keystrokes("enter");
+            wait_for(&view, cx, last);
+            wait_for_input(&view, cx, "");
+        }
+        assert!(cx.debug_bounds("to-end").is_none(), "ya está al final");
+
+        click(cx, "previous-command");
+        assert!(screen(&view, cx).contains("m1."));
+
+        // Dentro de su salida, la orden queda fija arriba y un clic en ella lleva a su principio.
+        view.update(cx, |view, cx| view.scroll(Scroll::Delta(-5), cx));
+        assert!(!screen(&view, cx).contains("m1."));
+        drag(&view, cx, (0, 3.5), (0, 3.5));
+        assert!(screen(&view, cx).contains("m1."));
+        view.read_with(cx, |view, cx| {
+            assert!(view.session.read(cx).term().lock().selection.is_none());
+        });
+
+        click(cx, "previous-command");
+        assert!(screen(&view, cx).contains("n1."));
+        click(cx, "next-command");
+        assert!(screen(&view, cx).contains("m1."));
+
+        click(cx, "to-end");
+        assert!(screen(&view, cx).contains("m200."));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("to-end").is_none());
+        view.read_with(cx, |view, _| assert_eq!(view.selected_command, None));
+
+        // Los programas a pantalla completa y la búsqueda se quedan con todo el sitio.
+        cx.simulate_input("printf '\\033[?1049hdentro'; read; printf '\\033[?1049l'");
+        cx.simulate_keystrokes("enter");
+        wait_for(&view, cx, "dentro");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("previous-command").is_none());
+    }
+
+    #[gpui::test]
+    fn a_blank_row_goes_on_each_side_of_the_divider(cx: &mut TestAppContext) {
+        let (view, cx) = open_zsh("hueco", cx);
+        let rows = |view: &TerminalView, cx: &App| {
+            let text = view.text(cx);
+            let rows = text.trim_end().lines();
+            let first = |row: &str| row.split("  ").next().unwrap_or_default().to_owned();
+            rows.map(first).collect::<Vec<_>>()
+        };
+        cx.simulate_input("echo hola");
+        wait_for_input(&view, cx, "echo hola");
+        cx.simulate_keystrokes("enter");
+        wait_for_view(&view, cx, "dos filas en blanco", |view, cx| {
+            rows(view, cx).ends_with(&["hola", "", "", "listo>"].map(str::to_owned))
+        });
+        wait_for_input(&view, cx, "");
+        cx.simulate_input("clear");
+        wait_for_input(&view, cx, "clear");
+        cx.simulate_keystrokes("enter");
+        wait_for_view(&view, cx, "solo la del prompt", |view, cx| {
+            rows(view, cx) == ["", "listo>"]
+        });
+    }
+
+    #[gpui::test]
+    fn the_prompt_stays_marked_when_zsh_draws_it_again(cx: &mut TestAppContext) {
+        let (view, cx) = open_zsh("repintar", cx);
+        let marked = |view: &TerminalView, cx: &App| {
+            let term = view.session.read(cx).term().lock();
+            let line = term.grid().cursor.point.line.0;
+            let prompts = prompts(&term, line, line);
+            // La fila en blanco de debajo de la línea es del prompt.
+            let rows = prompts.iter().map(|it| (it.first, it.last));
+            rows.eq([(line - 1, line)])
+        };
+        wait_for_view(&view, cx, "prompt marcado", marked);
+        cx.simulate_input("echo hola");
+        wait_for_input(&view, cx, "echo hola");
+        cx.simulate_keystrokes("enter");
+        wait_for_input(&view, cx, "");
+
+        cx.simulate_keystrokes("ctrl-l");
+        wait_for_view(&view, cx, "pantalla limpia", |view, cx| {
+            let text = view.text(cx);
+            text.contains("listo>") && !text.contains("hola")
+        });
+        wait_for_view(&view, cx, "marca tras Ctrl+L", marked);
+
+        cx.simulate_resize(size(px(500.), px(300.)));
+        cx.simulate_input("true");
+        wait_for_input(&view, cx, "true");
+        wait_for_view(&view, cx, "marca tras cambiar el tamaño", marked);
     }
 }

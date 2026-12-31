@@ -70,7 +70,7 @@ icons!(offered: [
     "monitor",
     "bot",
     "bell", "brand-rust", "brand-node", "brand-bun", "brand-deno", "brand-typescript", "brand-react", "brand-dotnet", "brand-python", "brand-go", "brand-docker", "brand-flutter", "brand-ruby", "brand-php", "brand-swift",
-], controls: ["x", "chevron-up", "chevron-down", "square-arrow-out-up-right"]);
+], controls: ["x", "chevron-up", "chevron-down", "arrow-down-to-line", "square-arrow-out-up-right"]);
 
 /// Más largo que cualquier emoji compuesto (familias, banderas).
 const MAX_EMOJI_CHARS: usize = 12;

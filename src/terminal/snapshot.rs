@@ -1,10 +1,17 @@
 //! Copia de la grilla visible en filas de tramos pintables. Puro.
 
+use std::ops::RangeInclusive;
+
 use alacritty_terminal::{
     event::EventListener,
     grid::Dimensions,
-    index::{Column, Point},
-    term::{Term, cell::Flags, point_to_viewport},
+    index::{Column, Line, Point},
+    term::{
+        Term,
+        cell::{Cell, Flags},
+        color::Colors,
+        point_to_viewport,
+    },
     vte::ansi::{Color, CursorShape, NamedColor, Rgb},
 };
 
@@ -103,96 +110,17 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
         let Some(row) = rows.get_mut(point.line) else {
             continue;
         };
-        let col = point.column.0;
-        let flags = cell.flags;
-        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
-            continue;
-        }
-        let cells = if flags.contains(Flags::WIDE_CHAR) {
-            2
-        } else {
-            1
-        };
-
-        let mut fg = theme::resolve(cell.fg, colors);
-        let mut bg = theme::resolve(cell.bg, colors);
-        if flags.contains(Flags::DIM) {
-            fg = theme::dim(fg);
-        }
-        if flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
         let selected = content.selection.is_some_and(|range| {
             range.contains(cell.point)
-                || cells == 2 && range.contains(Point::new(cell.point.line, cell.point.column + 1))
+                || cell.flags.contains(Flags::WIDE_CHAR)
+                    && range.contains(Point::new(cell.point.line, cell.point.column + 1))
         });
-        if selected {
-            bg = theme::SELECTION;
-        }
-        if bg != background {
-            push_fill(&mut row.fills, col, cells, bg);
-        }
-
-        let mut isolated = cells == 2 || cell.zerowidth().is_some();
-        if let Some(cursor) = &mut cursor
-            && (cursor.line, cursor.col) == (point.line, col)
-        {
-            cursor.cells = cells;
-            if cursor.shape == CursorShape::Block {
-                fg = bg;
-                isolated = true;
-            }
-        }
-
-        let style = RunStyle {
-            bold: flags.contains(Flags::BOLD),
-            italic: flags.contains(Flags::ITALIC),
-            underline: flags.intersects(Flags::ALL_UNDERLINES),
-            undercurl: flags.contains(Flags::UNDERCURL),
-            strikeout: flags.contains(Flags::STRIKEOUT),
-        };
-        let blank = flags.contains(Flags::HIDDEN) || matches!(cell.c, ' ' | '\t');
-        if blank && !style.decorated() {
-            // Un hueco no se ve: alarga el tramo abierto y, si sobra al final, se recorta.
-            // Los tramos subrayados o tachados no: ahí el hueco sí se vería.
-            if let Some(run) = open_run(&mut row.runs, col)
-                && !run.style.decorated()
-            {
-                run.text.push(' ');
-                run.cells += 1;
-            }
-            continue;
-        }
-        let character = if blank { ' ' } else { cell.c };
-        if !isolated
-            && let Some(run) = open_run(&mut row.runs, col)
-            && run.fg == fg
-            && run.style == style
-        {
-            run.text.push(character);
-            run.cells += 1;
-            continue;
-        }
-        let mut text = String::from(character);
-        text.extend(cell.zerowidth().into_iter().flatten());
-        row.runs.push(Run {
-            col,
-            cells,
-            text,
-            fg,
-            style,
-            isolated,
-        });
+        let under = cursor
+            .as_mut()
+            .filter(|cursor| (cursor.line, cursor.col) == (point.line, point.column.0));
+        push_cell(row, point.column.0, cell.cell, selected, under, colors);
     }
-
-    for run in rows.iter_mut().flat_map(|row| &mut row.runs) {
-        if !run.style.decorated() {
-            run.text.truncate(run.text.trim_end_matches(' ').len());
-            if !run.isolated {
-                run.cells = run.text.chars().count();
-            }
-        }
-    }
+    rows.iter_mut().for_each(trim);
 
     let free_cells = if cursor.is_some() && content.display_offset == 0 {
         let point = content.cursor.point;
@@ -214,6 +142,116 @@ pub fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
     }
 }
 
+/// Añade una celda a su fila.
+fn push_cell(
+    row: &mut Row,
+    col: usize,
+    cell: &Cell,
+    selected: bool,
+    cursor: Option<&mut Cursor>,
+    colors: &Colors,
+) {
+    let flags = cell.flags;
+    if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        return;
+    }
+    let cells = if flags.contains(Flags::WIDE_CHAR) {
+        2
+    } else {
+        1
+    };
+
+    let mut fg = theme::resolve(cell.fg, colors);
+    let mut bg = theme::resolve(cell.bg, colors);
+    if flags.contains(Flags::DIM) {
+        fg = theme::dim(fg);
+    }
+    if flags.contains(Flags::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if selected {
+        bg = theme::SELECTION;
+    }
+    if bg != theme::resolve(Color::Named(NamedColor::Background), colors) {
+        push_fill(&mut row.fills, col, cells, bg);
+    }
+
+    let mut isolated = cells == 2 || cell.zerowidth().is_some();
+    if let Some(cursor) = cursor {
+        cursor.cells = cells;
+        if cursor.shape == CursorShape::Block {
+            fg = bg;
+            isolated = true;
+        }
+    }
+
+    let style = RunStyle {
+        bold: flags.contains(Flags::BOLD),
+        italic: flags.contains(Flags::ITALIC),
+        underline: flags.intersects(Flags::ALL_UNDERLINES),
+        undercurl: flags.contains(Flags::UNDERCURL),
+        strikeout: flags.contains(Flags::STRIKEOUT),
+    };
+    let blank = flags.contains(Flags::HIDDEN) || matches!(cell.c, ' ' | '\t');
+    if blank && !style.decorated() {
+        // Un hueco no se ve: alarga el tramo abierto y, si sobra al final, se recorta.
+        // Los tramos subrayados o tachados no: ahí el hueco sí se vería.
+        if let Some(run) = open_run(&mut row.runs, col)
+            && !run.style.decorated()
+        {
+            run.text.push(' ');
+            run.cells += 1;
+        }
+        return;
+    }
+    let character = if blank { ' ' } else { cell.c };
+    if !isolated
+        && let Some(run) = open_run(&mut row.runs, col)
+        && run.fg == fg
+        && run.style == style
+    {
+        run.text.push(character);
+        run.cells += 1;
+        return;
+    }
+    let mut text = String::from(character);
+    text.extend(cell.zerowidth().into_iter().flatten());
+    row.runs.push(Run {
+        col,
+        cells,
+        text,
+        fg,
+        style,
+        isolated,
+    });
+}
+
+/// Quita los huecos que sobran al final de cada tramo.
+fn trim(row: &mut Row) {
+    for run in &mut row.runs {
+        if !run.style.decorated() {
+            run.text.truncate(run.text.trim_end_matches(' ').len());
+            if !run.isolated {
+                run.cells = run.text.chars().count();
+            }
+        }
+    }
+}
+
+/// Copia líneas de la grilla o del historial, se vean o no, sin cursor ni selección.
+pub fn lines<T>(term: &Term<T>, range: RangeInclusive<i32>) -> Vec<Row> {
+    let copy = |line: i32| {
+        let mut row = Row::default();
+        for col in 0..term.columns() {
+            let cell = &term.grid()[Line(line)][Column(col)];
+            push_cell(&mut row, col, cell, false, None, term.colors());
+        }
+        trim(&mut row);
+        row
+    };
+    range.map(copy).collect()
+}
+
 /// Último tramo, si termina justo en `col` y admite más celdas.
 fn open_run(runs: &mut [Run], col: usize) -> Option<&mut Run> {
     runs.last_mut()
@@ -232,7 +270,7 @@ mod tests {
     use alacritty_terminal::{
         event::VoidListener,
         grid::Scroll,
-        index::{Line, Side},
+        index::Side,
         selection::{Selection, SelectionType},
         term::{Config, test::TermSize},
         vte::ansi::Processor,
@@ -343,6 +381,15 @@ mod tests {
         let shot = snapshot(&term, false);
         assert_eq!(shot.cursor.unwrap().shape, CursorShape::HollowBlock);
         assert_eq!(shot.rows[0].runs[0].text, "ab");
+    }
+
+    #[test]
+    fn lines_out_of_view_can_be_copied() {
+        let term = term("\x1b[31muno\x1b[0m  \r\n2\r\n3\r\n4\r\n5");
+        let rows = lines(&term, -2..=-1);
+        assert_eq!(rows[0].runs[0].text, "uno");
+        assert_eq!(rows[0].runs[0].fg, theme::palette(1));
+        assert_eq!(rows[1].runs[0].text, "2");
     }
 
     #[test]

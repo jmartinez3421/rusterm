@@ -139,6 +139,127 @@ pub fn commands<T>(term: &Term<T>) -> Vec<Command> {
     commands
 }
 
+/// Filas de un prompt con lo escrito en él, se haya ejecutado o no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub first: i32,
+    pub last: i32,
+}
+
+/// Prompts que se ven entre dos líneas, ambas incluidas. Solo mira cerca de ellas: se llama en
+/// cada fotograma.
+pub fn prompts<T>(term: &Term<T>, top: i32, bottom: i32) -> Vec<Prompt> {
+    let mut prompts = Vec::new();
+    let mut open: Option<i32> = None;
+    // El primero puede empezar por encima de lo que se ve.
+    for line in find_up(term, top, 0).unwrap_or(top)..=term.bottommost_line().0 {
+        if is_marked(term, line, 0) {
+            // Se abandonó sin ejecutar, por ejemplo con Ctrl+C.
+            prompts.extend(open.map(|first| Prompt {
+                first,
+                last: line - 1,
+            }));
+            open = Some(line);
+        }
+        if line > bottom
+            && open.is_none_or(|first| first > bottom || line - first > MAX_PROMPT_ROWS)
+        {
+            open = None;
+            break;
+        }
+        if let Some(first) = open
+            && (1..term.columns()).any(|column| is_marked(term, line, column))
+        {
+            prompts.push(Prompt { first, last: line });
+            open = None;
+        }
+    }
+    // Se está escribiendo: llega hasta el cursor y lo que siga de su misma línea.
+    if let Some(first) = open {
+        let mut last = term.grid().cursor.point.line.0.max(first);
+        let wraps = |line: i32| {
+            term.grid()[Line(line)][term.last_column()]
+                .flags
+                .contains(Flags::WRAPLINE)
+        };
+        while last < term.bottommost_line().0 && wraps(last) {
+            last += 1;
+        }
+        prompts.push(Prompt { first, last });
+    }
+    prompts.retain(|prompt| prompt.last >= top && prompt.first <= bottom);
+    prompts
+}
+
+/// Orden cuya salida se está recorriendo, para dejarla fija arriba.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sticky {
+    /// Donde empieza de verdad.
+    pub prompt: i32,
+    /// Sus líneas que se pintan sobre las primeras filas de la pantalla.
+    pub first: i32,
+    pub last: i32,
+}
+
+/// Filas que puede tapar como máximo una orden fija.
+const MAX_STICKY_ROWS: i32 = 4;
+
+/// Solo tras subir: al final, un programa puede estar pintando en la primera fila.
+pub fn sticky<T>(term: &Term<T>) -> Option<Sticky> {
+    let offset = term.grid().display_offset() as i32;
+    let top = -offset;
+    if offset == 0 || is_marked(term, top, 0) {
+        return None;
+    }
+    let first = (term.topmost_line().0..top)
+        .rev()
+        .find(|line| is_marked(term, *line, 0))?;
+    let ran = |line: &i32| (1..term.columns()).any(|column| is_marked(term, *line, column));
+    let end = term.bottommost_line().0.min(first + MAX_PROMPT_ROWS);
+    // Si no se ejecutó, lo que hay debajo no es su salida.
+    let last = (first..=end)
+        .take_while(|line| *line == first || !is_marked(term, *line, 0))
+        .find(ran)?;
+    let rows = (last - first + 1)
+        .min(MAX_STICKY_ROWS)
+        .min((term.screen_lines() as i32 / 3).max(1));
+    // La orden siguiente la empuja hacia arriba al llegar.
+    let shown = (1..rows)
+        .find(|row| is_marked(term, top + row, 0))
+        .unwrap_or(rows);
+    Some(Sticky {
+        prompt: first,
+        first: first + rows - shown,
+        last: first + rows - 1,
+    })
+}
+
+/// Orden a la que se salta, contando desde la última. `None` es el final. Con la elegida fuera
+/// de la vista se parte de lo que se ve: `lines` filas, `offset` por encima del final.
+pub fn step(
+    commands: &[Command],
+    selected: Option<usize>,
+    older: bool,
+    offset: i32,
+    lines: i32,
+) -> Option<usize> {
+    let back = |index: usize| commands.len() - 1 - index;
+    let selected = selected.filter(|selected| {
+        let command = commands.iter().rev().nth(*selected);
+        command.is_some_and(|command| (-offset..lines - offset).contains(&command.prompt))
+    });
+    match (selected, older) {
+        (Some(selected), true) => Some((selected + 1).min(commands.len() - 1)),
+        (Some(selected), false) => selected.checked_sub(1),
+        (None, _) if offset == 0 => (older && !commands.is_empty()).then_some(0),
+        (None, true) => {
+            let above = commands.iter().rposition(|it| it.prompt < -offset);
+            (!commands.is_empty()).then(|| back(above.unwrap_or(0)))
+        }
+        (None, false) => commands.iter().position(|it| it.prompt > -offset).map(back),
+    }
+}
+
 /// Orden contando desde la última, que es la 0.
 pub fn nth_command<T>(term: &Term<T>, back: usize) -> Option<Command> {
     commands(term).into_iter().rev().nth(back)
@@ -160,6 +281,7 @@ pub fn output<T>(term: &Term<T>, command: &Command) -> Option<String> {
 mod tests {
     use alacritty_terminal::{
         event::VoidListener,
+        grid::Scroll,
         term::{Config, test::TermSize},
         vte::ansi::Processor,
     };
@@ -277,6 +399,98 @@ mod tests {
         shell.prompt();
         shell.feed("make\r\n\x1b]133;C\x07uno\r\ndos");
         assert_eq!(shell.outputs(), [some("uno\ndos")]);
+    }
+
+    fn visible(shell: &Shell, top: i32, bottom: i32) -> Vec<(i32, i32)> {
+        let prompts = prompts(&shell.term, top, bottom);
+        prompts.iter().map(|it| (it.first, it.last)).collect()
+    }
+
+    #[test]
+    fn prompts_cover_what_was_typed_and_nothing_else() {
+        let mut shell = Shell::new(100);
+        // Ocupa dos filas de 20 columnas.
+        shell.run("echo 123456789 123456789", "x\r\n");
+        shell.prompt();
+        shell.feed("a medias^C\r\n");
+        shell.prompt();
+        assert_eq!(visible(&shell, 0, 5), [(0, 1), (3, 3), (4, 4)]);
+        assert_eq!(visible(&shell, 1, 2), [(0, 1)], "empieza más arriba");
+        assert_eq!(visible(&shell, 2, 2), []);
+        assert_eq!(visible(&shell, 0, 0), [(0, 1)], "acaba más abajo");
+
+        // Lo que se escribe puede ocupar varias filas, con el cursor en la primera.
+        shell.feed("123456789 123456789 123\x1b[5;4H");
+        assert_eq!(visible(&shell, 0, 5).last(), Some(&(4, 5)));
+    }
+
+    #[test]
+    fn a_running_command_has_no_prompt_below() {
+        let mut shell = Shell::new(100);
+        shell.prompt();
+        shell.feed("make\r\n\x1b]133;C\x07uno\r\ndos\r\ntres");
+        assert_eq!(visible(&shell, 0, 5), [(0, 0)]);
+    }
+
+    #[test]
+    fn the_command_being_read_stays_on_top_until_the_next_one_pushes_it() {
+        let mut shell = Shell::new(100);
+        // Filas 0-1 la orden, 2-9 su salida, 10 la siguiente y 11-18 la suya.
+        shell.run("echo 123456789 123456789", &"x\r\n".repeat(8));
+        shell.run("dos", &"y\r\n".repeat(8));
+        shell.prompt();
+        let history = shell.term.history_size() as i32;
+        let mut at = |row: i32| {
+            shell.term.scroll_display(Scroll::Bottom);
+            shell.term.scroll_display(Scroll::Delta(history - row));
+            sticky(&shell.term).map(|it| {
+                let line = |line: i32| line + history;
+                (line(it.prompt), line(it.first), line(it.last))
+            })
+        };
+        assert_eq!(at(0), None, "ya se ve");
+        assert_eq!(at(1), Some((0, 0, 1)));
+        assert_eq!(at(5), Some((0, 0, 1)));
+        assert_eq!(at(9), Some((0, 1, 1)), "asoma la siguiente");
+        assert_eq!(at(10), None);
+        assert_eq!(at(11), Some((10, 10, 10)));
+        assert_eq!(at(history), None, "al final no tapa nada");
+    }
+
+    #[test]
+    fn an_abandoned_prompt_is_never_sticky() {
+        let mut shell = Shell::new(100);
+        shell.prompt();
+        shell.feed(&"nada\r\n".repeat(12));
+        shell.term.scroll_display(Scroll::Delta(2));
+        assert_eq!(sticky(&shell.term), None);
+    }
+
+    #[test]
+    fn stepping_starts_from_what_is_on_screen() {
+        let command = |prompt| Command {
+            prompt,
+            output: prompt + 1,
+            end: prompt + 9,
+        };
+        // Pantalla de 6 filas; la última orden empieza en la fila 0.
+        let commands = [-30, -20, -10, 0].map(command);
+        let step = |selected, older, offset| step(&commands, selected, older, offset, 6);
+        assert_eq!(step(None, true, 0), Some(0));
+        assert_eq!(step(None, false, 0), None);
+        assert_eq!(step(Some(0), true, 0), Some(1));
+        assert_eq!(step(Some(1), false, 10), Some(0));
+        assert_eq!(step(Some(0), false, 0), None);
+        assert_eq!(step(Some(3), true, 30), Some(3), "no hay más arriba");
+
+        // A mano hasta la mitad de la salida de la segunda.
+        for selected in [None, Some(0)] {
+            assert_eq!(step(selected, true, 15), Some(2), "su propia orden");
+            assert_eq!(step(selected, false, 15), Some(1), "la siguiente");
+        }
+        assert_eq!(step(None, true, 35), Some(3));
+        assert_eq!(super::step(&[], None, true, 0, 6), None);
+        assert_eq!(super::step(&[], None, true, 5, 6), None);
     }
 
     #[test]
