@@ -10,6 +10,7 @@ use std::{
 use anyhow::{Context as _, ensure};
 
 use super::Location;
+use crate::terminal::process::spawn_alone;
 
 /// Editores que se prueban si no hay ninguno configurado: programa, aplicación y argumentos.
 const KNOWN: [(&str, &str, &str); 4] = [
@@ -71,13 +72,15 @@ pub fn open(template: Option<&str>, location: &Location) -> anyhow::Result<()> {
         .context("`editor` está vacío en config.toml")?;
     // `Command` busca el programa en el PATH de este proceso, no en el que se le pasa al hijo.
     let program = find(program, &search_path).unwrap_or_else(|| program.into());
-    let status = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .args(arguments)
         .env("PATH", &search_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    let status = spawn_alone(|| command.spawn())
+        .and_then(|mut child| child.wait())
         .with_context(|| format!("no se pudo ejecutar {}", program.display()))?;
     ensure!(
         status.success(),

@@ -235,7 +235,7 @@ impl PtyLoop {
         listener: Listener,
         messages: mpsc::Receiver<Msg>,
     ) -> io::Result<Self> {
-        let mut pty = open_pty(|| tty::new(options, size, 0))?;
+        let mut pty = open_pty(|| process::spawn_alone(|| tty::new(options, size, 0)))?;
         let poller = Arc::new(Poller::new()?);
         let interest = Interest::readable(PTY_KEY);
         // SAFETY: `run` da de baja el PTY antes de que `self` se destruya.
@@ -595,6 +595,22 @@ mod tests {
         assert_eq!(fail(REDRIVE_OPEN, 2), (true, 3));
         assert_eq!(fail(REDRIVE_OPEN, 99), (false, OPEN_ATTEMPTS));
         assert_eq!(fail(libc::ENOENT, 2), (false, 1));
+    }
+
+    #[test]
+    fn terminals_opened_at_the_same_instant_all_start() {
+        for _ in 0..8 {
+            // Siguen todas abiertas mientras se comprueba: la que se quedara esperando a otra no
+            // arrancaría nunca.
+            let sessions: Vec<Session> =
+                (0..12).map(|_| Session::shell("echo listo; cat")).collect();
+            for session in &sessions {
+                session.wait_until("arranque", |session| session.text().contains("listo"));
+            }
+            for session in &sessions {
+                session.handle.send(Msg::Shutdown);
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,22 @@
-//! Directorio actual del programa que tiene el terminal en primer plano.
+//! Lanzamiento de procesos y directorio del que está en primer plano.
 
-use std::{fs::File, os::fd::AsRawFd, path::PathBuf};
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    path::PathBuf,
+    sync::{Mutex, PoisonError},
+};
+
+/// Ejecuta `spawn` sin que ningún otro hilo lance un proceso a la vez.
+///
+/// macOS no puede crear una tubería ya marcada para no heredarse. Si otro hilo lanza un proceso
+/// justo entonces, ese proceso se queda con ella y `Command::spawn`, que espera a que se cierre,
+/// no vuelve hasta que el otro termina: una terminal no arrancaría hasta cerrar otra.
+pub fn spawn_alone<T>(spawn: impl FnOnce() -> T) -> T {
+    static SPAWNING: Mutex<()> = Mutex::new(());
+    let _guard = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
+    spawn()
+}
 
 /// Consulta el grupo en primer plano del PTY y el directorio de su líder. Son dos llamadas
 /// al sistema sin disco. `None` si el proceso no es del usuario (`login`, `sudo`) o ha terminado.

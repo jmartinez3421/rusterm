@@ -28,6 +28,7 @@ Toolchain: Rust estable reciente (gpui 0.3 no garantiza MSRV y sigue a la últim
 - **Una ventana tapada o en otro Space no se repinta.** Una captura en segundo plano puede ser antigua.
 - **Las consultas de los programas (OSC 11, DA1) se contestan en `Listener`**, no en la UI: las respuestas deben salir en el orden pedido.
 - **Abrir un PTY puede fallar con `os error -6`** (`EREDRIVEOPEN`, se escapa del kernel si se abren varios a la vez). `open_pty` reintenta; no quitarlo.
+- **Todo proceso se lanza con `process::spawn_alone`.** Dos `Command::spawn` simultáneos en macOS pueden bloquear uno hasta que termine el otro (tubería heredada).
 - **La integración de zsh usa `ZDOTDIR`.** Lo primero que hace el script es restaurarlo: si no, zsh no leería los archivos del usuario ni su historial.
 - **Lo que llega por el PTY no es de fiar.** La línea en edición lleva una clave por sesión; las sugerencias nunca incluyen caracteres de control ni se ejecutan solas.
 - **gpui no distingue la inercia del trackpad**: llega como `Moved` después de `Ended`. `Swipe` la ignora. Una rueda lateral solo envía `Moved`.
