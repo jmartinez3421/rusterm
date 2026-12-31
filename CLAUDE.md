@@ -77,6 +77,7 @@ src/
   config.rs          ~/.config/rust-term/config.toml, leído al arrancar
 assets/shell/zshenv.zsh   integración de zsh: OSC 133 y OSC 6973 (línea en edición)
 assets/completions/       definiciones incluidas, mismo formato que las del usuario
+assets/app-icon/          icono de la app; tras tocar icon.svg, `scripts/app-icon.sh` rehace el .icns
 ```
 
 Flujo: hilo del PTY (`polling`) -> `Processor::advance` sobre `Arc<FairMutex<Term>>` -> aviso por canal, coalescido -> `cx.notify()` -> el `Element` copia un snapshot con el lock tomado, lo suelta y pinta.
